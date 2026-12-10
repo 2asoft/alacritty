@@ -18,13 +18,15 @@
   "observations": [
     {
       "available": true,
-      "cell_size_response": false,
-      "kgp_response": false,
+      "cell_size_response": true,
+      "kgp_response": true,
       "leaked_placeholder_magenta_pixels": 6,
       "primary_device_attributes_response": true,
       "primary_red_pixels": 0,
       "response_sequence": [
+        "kgp-ok",
         "text-area-pixels",
+        "cell-size-pixels",
         "screen-size-cells",
         "primary-device-attributes"
       ],
@@ -57,7 +59,7 @@
   ],
   "purpose": "observational, not pass/fail",
   "schema": 1,
-  "source_digest": "a0bc28814a471e6e95522ce354fa0752b13849abf26074e537ea907c498e5ba4",
+  "source_digest": "ccd415f2180a65effbf68b51b80489a42d3f6fb45d7e6a43ce4fc68c0590556e",
   "toolchain": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
   }

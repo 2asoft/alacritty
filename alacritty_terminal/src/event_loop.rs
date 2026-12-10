@@ -15,6 +15,7 @@ use log::error;
 use polling::{Event as PollingEvent, Events, PollMode, Poller};
 
 use crate::event::{self, Event, EventListener, WindowSize};
+use crate::graphics::DeferredGraphics;
 use crate::sync::FairMutex;
 use crate::term::Term;
 use crate::{thread, tty};
@@ -85,6 +86,16 @@ where
         EventLoopSender { sender: self.tx.clone(), poller: self.poll.clone() }
     }
 
+    fn process_deferred_graphics(&self, mut work: DeferredGraphics) {
+        loop {
+            let prepared = work.process();
+            match self.terminal.lock_unfair().commit_deferred_graphics(prepared) {
+                Some(continuation) => work = continuation,
+                None => break,
+            }
+        }
+    }
+
     /// Drain the channel.
     ///
     /// Returns `false` when a shutdown message was received.
@@ -111,53 +122,71 @@ where
         X: Write,
     {
         let mut unprocessed = 0;
+        let mut recorded = 0;
         let mut processed = 0;
 
         // Reserve the next terminal lock for PTY reading.
-        let _terminal_lease = Some(self.terminal.lease());
+        let mut _terminal_lease = Some(self.terminal.lease());
         let mut terminal = None;
 
         loop {
-            // Read from the PTY.
-            match self.pty.reader().read(&mut buf[unprocessed..]) {
-                // This is received on Windows/macOS when no more data is readable from the PTY.
-                Ok(0) if unprocessed == 0 => break,
-                Ok(got) => unprocessed += got,
-                Err(err) => match err.kind() {
-                    ErrorKind::Interrupted | ErrorKind::WouldBlock => {
-                        // Go back to mio if we're caught up on parsing and the PTY would block.
-                        if unprocessed == 0 {
-                            break;
-                        }
+            // Replay synchronized bytes before reading more PTY input. Replay can stop on an
+            // ordered graphics barrier even though all corresponding PTY bytes were already read.
+            if !state.parser.has_pending_input() {
+                match self.pty.reader().read(&mut buf[unprocessed..]) {
+                    // This is received on Windows/macOS when no more data is readable from the PTY.
+                    Ok(0) if unprocessed == 0 => break,
+                    Ok(got) => unprocessed += got,
+                    Err(err) => match err.kind() {
+                        ErrorKind::Interrupted | ErrorKind::WouldBlock => {
+                            // Go back to mio if we're caught up on parsing and the PTY would block.
+                            if unprocessed == 0 {
+                                break;
+                            }
+                        },
+                        _ => return Err(err),
                     },
-                    _ => return Err(err),
-                },
+                }
             }
 
             // Attempt to lock the terminal.
-            let terminal = match &mut terminal {
+            let terminal_guard = match &mut terminal {
                 Some(terminal) => terminal,
                 None => terminal.insert(match self.terminal.try_lock_unfair() {
-                    // Force block if we are at the buffer size limit.
-                    None if unprocessed >= READ_BUFFER_SIZE => self.terminal.lock_unfair(),
+                    // Force block when the read buffer is full or synchronized replay is pending.
+                    None if unprocessed >= READ_BUFFER_SIZE || state.parser.has_pending_input() => {
+                        self.terminal.lock_unfair()
+                    },
                     None => continue,
                     Some(terminal) => terminal,
                 }),
             };
 
-            // Write a copy of the bytes to the ref test file.
+            // Write newly read bytes to the ref test file exactly once.
             if let Some(writer) = &mut writer {
-                writer.write_all(&buf[..unprocessed]).unwrap();
+                writer.write_all(&buf[recorded..unprocessed]).unwrap();
             }
 
-            // Parse the incoming bytes.
-            state.parser.advance(&mut **terminal, &buf[..unprocessed]);
+            // Stop at graphics command barriers and retain the unconsumed suffix.
+            let consumed =
+                state.parser.advance_until_terminated(&mut **terminal_guard, &buf[..unprocessed]);
+            let graphics = terminal_guard.take_deferred_graphics();
+            processed += consumed;
+            buf.copy_within(consumed..unprocessed, 0);
+            unprocessed -= consumed;
+            recorded = unprocessed;
 
-            processed += unprocessed;
-            unprocessed = 0;
+            if let Some(graphics) = graphics {
+                // Heavy payload processing must not hold the terminal mutex.
+                terminal = None;
+                _terminal_lease = None;
+                self.process_deferred_graphics(graphics);
+                _terminal_lease = Some(self.terminal.lease());
+            }
 
-            // Assure we're not blocking the terminal too long unnecessarily.
-            if processed >= MAX_LOCKED_READ {
+            // Assure we're not blocking the terminal too long unnecessarily. Bytes already read
+            // from the PTY must be parsed before returning since they cannot be put back.
+            if should_yield_terminal(processed, unprocessed) && !state.parser.has_pending_input() {
                 break;
             }
         }
@@ -243,7 +272,20 @@ where
 
                 // Handle synchronized update timeout.
                 if events.is_empty() && self.rx.peek().is_none() {
-                    state.parser.stop_sync(&mut *self.terminal.lock());
+                    let graphics = {
+                        let mut terminal = self.terminal.lock();
+                        state.parser.stop_sync(&mut *terminal);
+                        terminal.take_deferred_graphics()
+                    };
+                    if let Some(graphics) = graphics {
+                        self.process_deferred_graphics(graphics);
+                    }
+                    if state.parser.has_pending_input() {
+                        if let Err(err) = self.pty_read(&mut state, &mut buf, pipe.as_mut()) {
+                            error!("PTY read error while flushing synchronized update: {err}");
+                            break 'event_loop;
+                        }
+                    }
                     self.event_proxy.send_event(Event::Wakeup);
                     continue;
                 }
@@ -322,6 +364,10 @@ where
             (self, state)
         })
     }
+}
+
+fn should_yield_terminal(processed: usize, unprocessed: usize) -> bool {
+    processed >= MAX_LOCKED_READ && unprocessed == 0
 }
 
 /// Helper type which tracks how much of a buffer has been written.
@@ -482,5 +528,16 @@ impl<T> PeekableReceiver<T> {
                 res => res.ok(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_read_never_yields_with_already_read_suffix() {
+        assert!(!should_yield_terminal(MAX_LOCKED_READ, 1));
+        assert!(should_yield_terminal(MAX_LOCKED_READ, 0));
     }
 }

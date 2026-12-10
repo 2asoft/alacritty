@@ -1,5 +1,6 @@
 //! Exports the `Term` type which is a high-level API for the Grid.
 
+use std::collections::HashMap;
 use std::ops::{Index, IndexMut, Range};
 use std::sync::Arc;
 use std::{cmp, mem, ptr, slice, str};
@@ -14,6 +15,12 @@ use log::{debug, trace};
 use unicode_width::UnicodeWidthChar;
 
 use crate::event::{Event, EventListener};
+use crate::graphics::{
+    Action as GraphicsAction, Command as GraphicsCommand, DeferredGraphics, EncodedPayload,
+    GraphicsApcParser, GraphicsError, GraphicsRenderSnapshot, GraphicsRequest, GraphicsState,
+    ParsedCommand, PendingResult, PendingTransmission, PlacementHandle, PreparedGraphics,
+    ProcessedCommand, ProcessingOptions, RenderablePlaceholder, decode_placeholder,
+};
 use crate::grid::{Dimensions, Grid, GridIterator, Scroll};
 use crate::index::{self, Boundary, Column, Direction, Line, Point, Side};
 use crate::selection::{Selection, SelectionRange, SelectionType};
@@ -327,6 +334,30 @@ pub struct Term<T> {
 
     /// Config directly for the terminal.
     config: Config,
+
+    cell_width: u16,
+    cell_height: u16,
+
+    /// Streaming parser for the current APC graphics command.
+    graphics_parser: GraphicsApcParser,
+
+    /// Completed command waiting at the ordered PTY parser barrier.
+    graphics_command: Option<Result<ParsedCommand, GraphicsError>>,
+
+    /// Incomplete direct chunk transmission.
+    pending_graphics_transmission: Option<PendingTransmission>,
+
+    /// Placement anchor currently undergoing deferred graphics processing.
+    deferred_graphics_anchor: Option<Point>,
+
+    graphics_processing: bool,
+    cancel_graphics_processing: bool,
+
+    /// Graphics state paired with the active grid.
+    graphics: GraphicsState,
+
+    /// Graphics state paired with the inactive grid.
+    inactive_graphics: GraphicsState,
 }
 
 /// Configuration options for the [`Term`].
@@ -351,6 +382,9 @@ pub struct Config {
 
     /// OSC52 support mode.
     pub osc52: Osc52,
+
+    /// Kitty graphics protocol options.
+    pub graphics: GraphicsConfig,
 }
 
 impl Default for Config {
@@ -362,7 +396,24 @@ impl Default for Config {
             vi_mode_cursor_style: Default::default(),
             kitty_keyboard: Default::default(),
             osc52: Default::default(),
+            graphics: Default::default(),
         }
+    }
+}
+
+/// Kitty graphics protocol options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphicsConfig {
+    /// Maximum decoded image bytes retained per screen buffer.
+    pub storage_limit: usize,
+
+    /// Whether commands may read regular files or shared memory.
+    pub local_transmission: bool,
+}
+
+impl Default for GraphicsConfig {
+    fn default() -> Self {
+        Self { storage_limit: 320_000_000, local_transmission: true }
     }
 }
 
@@ -382,6 +433,56 @@ pub enum Osc52 {
     OnlyPaste,
     /// Both are accepted.
     CopyPaste,
+}
+
+fn resize_grid_with_graphics(
+    grid: &mut Grid<Cell>,
+    graphics: &mut GraphicsState,
+    mut deferred_anchor: Option<&mut Option<Point>>,
+    reflow: bool,
+    lines: usize,
+    columns: usize,
+) {
+    const DEFERRED_ANCHOR: u64 = u64::MAX;
+
+    let tracked_anchors = graphics.tracked_anchors();
+    let pending_point = deferred_anchor.as_deref().copied().flatten();
+    if tracked_anchors.is_empty() && pending_point.is_none() {
+        grid.resize(reflow, lines, columns);
+        return;
+    }
+    if let Some(point) = pending_point {
+        if point.line >= grid.topmost_line()
+            && point.line <= grid.bottommost_line()
+            && point.column.0 < grid.columns()
+        {
+            grid[point].push_graphics_anchor(DEFERRED_ANCHOR);
+        }
+    }
+    for (handle, point) in tracked_anchors {
+        if point.line >= grid.topmost_line()
+            && point.line <= grid.bottommost_line()
+            && point.column.0 < grid.columns()
+        {
+            grid[point].push_graphics_anchor(handle.0);
+        }
+    }
+
+    grid.resize(reflow, lines, columns);
+
+    let mut anchors = HashMap::new();
+    for line in grid.topmost_line().0..grid.screen_lines() as i32 {
+        for column in 0..grid.columns() {
+            let point = Point::new(Line(line), Column(column));
+            for handle in grid[point].take_graphics_anchors() {
+                anchors.insert(PlacementHandle(handle), point);
+            }
+        }
+    }
+    if let Some(deferred_anchor) = deferred_anchor.as_mut() {
+        **deferred_anchor = anchors.remove(&PlacementHandle(DEFERRED_ANCHOR));
+    }
+    graphics.update_tracked_anchors(&anchors);
 }
 
 impl<T> Term<T> {
@@ -412,6 +513,7 @@ impl<T> Term<T> {
         let num_lines = dimensions.screen_lines();
 
         let history_size = config.scrolling_history;
+        let graphics_storage_limit = config.graphics.storage_limit;
         let grid = Grid::new(num_lines, num_cols, history_size);
         let inactive_grid = Grid::new(num_lines, num_cols, 0);
 
@@ -422,12 +524,19 @@ impl<T> Term<T> {
         // Initialize terminal damage, covering the entire terminal upon launch.
         let damage = TermDamageState::new(num_cols, num_lines);
 
+        let mut graphics = GraphicsState::new(graphics_storage_limit);
+        graphics.set_visible_lines(num_lines);
+        let mut inactive_graphics = GraphicsState::new(graphics_storage_limit);
+        inactive_graphics.set_visible_lines(num_lines);
+
         Term {
             inactive_grid,
             scroll_region,
             event_proxy,
             damage,
             config,
+            cell_width: 1,
+            cell_height: 1,
             grid,
             tabs,
             inactive_keyboard_mode_stack: Default::default(),
@@ -441,6 +550,14 @@ impl<T> Term<T> {
             selection: Default::default(),
             title: Default::default(),
             mode: Default::default(),
+            graphics_parser: Default::default(),
+            graphics_command: None,
+            pending_graphics_transmission: None,
+            deferred_graphics_anchor: None,
+            graphics_processing: false,
+            cancel_graphics_processing: false,
+            graphics,
+            inactive_graphics,
         }
     }
 
@@ -519,6 +636,15 @@ impl<T> Term<T> {
             self.keyboard_mode_stack = Vec::new();
             self.inactive_keyboard_mode_stack = Vec::new();
             self.mode.remove(TermMode::KITTY_KEYBOARD_PROTOCOL);
+        }
+
+        self.graphics.set_storage_limit(self.config.graphics.storage_limit);
+        self.inactive_graphics.set_storage_limit(self.config.graphics.storage_limit);
+        if self.graphics_processing
+            && old_config.graphics.local_transmission
+            && !self.config.graphics.local_transmission
+        {
+            self.cancel_graphics_processing = true;
         }
 
         // Damage everything on config updates.
@@ -641,6 +767,436 @@ impl<T> Term<T> {
         RenderableContent::new(self)
     }
 
+    /// Take or assemble the graphics request at the current ordered parser barrier.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    fn take_graphics_request(&mut self) -> Option<GraphicsRequest> {
+        let parsed = match self.graphics_command.take()? {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.pending_graphics_transmission = None;
+                self.deferred_graphics_anchor = None;
+                return Some(GraphicsRequest::Invalid { command: None, error });
+            },
+        };
+        let encoded_limit = match self
+            .graphics
+            .decode_limit(&parsed.command)
+            .checked_mul(4)
+            .and_then(|limit| limit.checked_div(3))
+            .and_then(|limit| limit.checked_add(4))
+        {
+            Some(limit) => limit,
+            None => {
+                self.pending_graphics_transmission = None;
+                self.deferred_graphics_anchor = None;
+                return Some(GraphicsRequest::Invalid {
+                    command: Some(parsed.command),
+                    error: GraphicsError::TooLarge,
+                });
+            },
+        };
+
+        let request = if let Some(pending) = self.pending_graphics_transmission.take() {
+            if parsed.command.action == Some(GraphicsAction::Delete) {
+                GraphicsRequest::Command {
+                    command: parsed.command,
+                    payload: EncodedPayload::Single(parsed.payload),
+                }
+            } else {
+                match pending.push(parsed, encoded_limit) {
+                    Ok(PendingResult::Pending(pending)) => {
+                        self.pending_graphics_transmission = Some(pending);
+                        return None;
+                    },
+                    Ok(PendingResult::Complete(request)) => request,
+                    Err(error) => {
+                        self.deferred_graphics_anchor = None;
+                        return Some(error.into_request());
+                    },
+                }
+            }
+        } else if parsed.command.more == Some(true)
+            && parsed.command.transmission.unwrap_or_default()
+                == crate::graphics::Transmission::Direct
+        {
+            match PendingTransmission::start(parsed, encoded_limit) {
+                Ok(pending) => self.pending_graphics_transmission = Some(pending),
+                Err(error) => return Some(error.into_request()),
+            }
+            return None;
+        } else {
+            GraphicsRequest::Command {
+                command: parsed.command,
+                payload: EncodedPayload::Single(parsed.payload),
+            }
+        };
+
+        self.deferred_graphics_anchor = Some(self.grid.cursor.point);
+        Some(request)
+    }
+
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) fn take_deferred_graphics(&mut self) -> Option<DeferredGraphics> {
+        let request = self.take_graphics_request()?;
+        let decode_limit =
+            request.command().map_or(self.config.graphics.storage_limit, |command| {
+                self.graphics.decode_limit(command)
+            });
+        self.graphics_processing = true;
+        self.cancel_graphics_processing = false;
+        Some(DeferredGraphics::decode(request, ProcessingOptions {
+            decode_limit,
+            local_transmission: self.config.graphics.local_transmission,
+        }))
+    }
+
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) fn commit_deferred_graphics(
+        &mut self,
+        prepared: PreparedGraphics,
+    ) -> Option<DeferredGraphics>
+    where
+        T: EventListener,
+    {
+        self.graphics.set_visible_lines(self.screen_lines());
+        match prepared {
+            PreparedGraphics::Command(ProcessedCommand::Decoded { command, image })
+                if command.action == Some(GraphicsAction::TransmitFrame)
+                    && !self.cancel_graphics_processing =>
+            {
+                let identity = command.clone();
+                match self.graphics.prepare_store_frame(command, image) {
+                    Ok(work) => Some(DeferredGraphics::Compose(work)),
+                    Err(error) => {
+                        self.commit_graphics_command(ProcessedCommand::Error {
+                            command: Some(identity),
+                            error,
+                        });
+                        None
+                    },
+                }
+            },
+            PreparedGraphics::Command(ProcessedCommand::Metadata(command))
+                if command.action == Some(GraphicsAction::ComposeFrame)
+                    && !self.cancel_graphics_processing =>
+            {
+                let identity = command.clone();
+                match self.graphics.prepare_compose_frames(command) {
+                    Ok(work) => Some(DeferredGraphics::Compose(work)),
+                    Err(error) => {
+                        self.commit_graphics_command(ProcessedCommand::Error {
+                            command: Some(identity),
+                            error,
+                        });
+                        None
+                    },
+                }
+            },
+            PreparedGraphics::Frame(prepared) => {
+                if std::mem::take(&mut self.cancel_graphics_processing) {
+                    self.graphics_processing = false;
+                    self.deferred_graphics_anchor = None;
+                    return None;
+                }
+                let command = prepared.command.clone();
+                let result = self.graphics.commit_frame(prepared);
+                self.graphics_processing = false;
+                self.deferred_graphics_anchor = None;
+                match result {
+                    Ok(crate::graphics::FrameCommit::Stored { frame_number }) => {
+                        let mut response = command;
+                        response.rows = Some(frame_number);
+                        self.graphics_response(
+                            &response,
+                            Ok(std::num::NonZeroU32::new(response.image_id.unwrap_or(0))),
+                        );
+                    },
+                    Ok(crate::graphics::FrameCommit::Composed) => {
+                        self.graphics_response(
+                            &command,
+                            Ok(std::num::NonZeroU32::new(command.image_id.unwrap_or(0))),
+                        );
+                    },
+                    Err(error) => self.graphics_response(&command, Err(error)),
+                }
+                self.mark_fully_damaged();
+                None
+            },
+            PreparedGraphics::Command(command) => {
+                self.commit_graphics_command(command);
+                None
+            },
+        }
+    }
+
+    /// Process all pending deferred graphics stages at the current parser barrier for fuzzing.
+    #[cfg(feature = "fuzzing")]
+    pub fn process_graphics_barrier_for_fuzzing(&mut self)
+    where
+        T: EventListener,
+    {
+        let mut work = self.take_deferred_graphics();
+        while let Some(current) = work {
+            work = self.commit_deferred_graphics(current.process());
+        }
+    }
+
+    /// Commit a graphics command processed outside the terminal lock.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    fn commit_graphics_command(&mut self, processed: ProcessedCommand)
+    where
+        T: EventListener,
+    {
+        self.graphics_processing = false;
+        self.graphics.set_visible_lines(self.screen_lines());
+        if std::mem::take(&mut self.cancel_graphics_processing) {
+            self.deferred_graphics_anchor = None;
+            return;
+        }
+        let anchor = self.deferred_graphics_anchor.take();
+        match processed {
+            ProcessedCommand::Decoded { command, image } => {
+                let result = if command.action == Some(GraphicsAction::TransmitAndPlace) {
+                    let anchor = anchor.unwrap_or(self.grid.cursor.point);
+                    self.graphics
+                        .store_and_place(&command, image, anchor, self.cell_width, self.cell_height)
+                        .map(|(outcome, span)| (outcome.image_id, Some(span)))
+                } else {
+                    self.graphics.store(&command, image).map(|outcome| (outcome.image_id, None))
+                };
+                if let Ok((_, Some(span))) = result {
+                    self.advance_graphics_cursor(&command, span);
+                }
+                self.graphics_response(&command, result.map(|(image_id, _)| image_id));
+            },
+            ProcessedCommand::Metadata(command) => {
+                if command.action == Some(GraphicsAction::Delete) {
+                    let visible_lines = Line(0)..Line(self.screen_lines() as i32);
+                    let (_, origins) = self.graphics_placeholder_state(false);
+                    let result = self
+                        .graphics
+                        .delete_with_virtual_origins(
+                            &command,
+                            self.grid.cursor.point,
+                            visible_lines,
+                            &origins,
+                        )
+                        .map(|_| std::num::NonZeroU32::new(command.image_id.unwrap_or(0)));
+                    self.graphics_response(&command, result);
+                } else if command.action == Some(GraphicsAction::Place) {
+                    let result = self
+                        .graphics
+                        .placement_cell_span(&command, self.cell_width, self.cell_height)
+                        .and_then(|span| {
+                            self.graphics
+                                .place_with_span(
+                                    &command,
+                                    anchor.unwrap_or(self.grid.cursor.point),
+                                    span,
+                                )
+                                .map(|_| {
+                                    (std::num::NonZeroU32::new(command.image_id.unwrap_or(0)), span)
+                                })
+                        });
+                    if let Ok((_, span)) = result {
+                        self.advance_graphics_cursor(&command, span);
+                    }
+                    self.graphics_response(&command, result.map(|(image_id, _)| image_id));
+                } else if command.action == Some(GraphicsAction::Animate) {
+                    if let Err(error) = self.graphics.control_animation(&command) {
+                        self.graphics_response(&command, Err(error));
+                    }
+                } else if command.more != Some(true) {
+                    self.graphics_response(&command, Err(GraphicsError::Unsupported));
+                }
+            },
+            ProcessedCommand::Error { command: Some(command), error } => {
+                self.graphics_response(&command, Err(error));
+            },
+            ProcessedCommand::Error { command: None, .. } => (),
+        }
+        self.mark_fully_damaged();
+    }
+
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    fn advance_graphics_cursor(&mut self, command: &GraphicsCommand, span: (u32, u32))
+    where
+        T: EventListener,
+    {
+        if command.cursor_policy == Some(1)
+            || command.unicode_placeholder.unwrap_or(0) != 0
+            || command.parent_image_id.unwrap_or(0) != 0
+            || command.parent_placement_id.unwrap_or(0) != 0
+        {
+            return;
+        }
+        let columns = usize::try_from(span.0).unwrap_or(usize::MAX).min(self.columns());
+        let rows = usize::try_from(span.1).unwrap_or(usize::MAX).min(self.screen_lines());
+        self.move_forward(columns);
+        self.move_down(rows);
+    }
+
+    /// Advance active graphics animations at `now` and return the next deadline, if any.
+    pub fn advance_graphics_animations(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let (deadline, changed) = self.graphics.advance_animations(now);
+        if changed {
+            self.mark_fully_damaged();
+        }
+        deadline
+    }
+
+    /// Capture active-screen classic placements and visible placeholders for rendering.
+    pub fn graphics_render_snapshot(&self) -> GraphicsRenderSnapshot {
+        let has_virtual = self.graphics.has_virtual_placements();
+        let has_classic = self.graphics.has_classic_placements();
+        if !has_virtual && !has_classic {
+            return GraphicsRenderSnapshot::default();
+        }
+        if !has_virtual {
+            return GraphicsRenderSnapshot {
+                classic: self.graphics.renderables(),
+                placeholders: Vec::new(),
+            };
+        }
+
+        let (placeholders, origins) = self.graphics_placeholder_state(true);
+        let classic = if has_classic {
+            self.graphics.renderables_with_virtual_origins(|handle| origins.get(&handle).copied())
+        } else {
+            Vec::new()
+        };
+        GraphicsRenderSnapshot { classic, placeholders }
+    }
+
+    fn graphics_placeholder_state(
+        &self,
+        collect_visible: bool,
+    ) -> (Vec<RenderablePlaceholder>, HashMap<PlacementHandle, Point>) {
+        let required = self.graphics.required_virtual_origins();
+        if !self.graphics.has_virtual_placements() || (!collect_visible && required.is_empty()) {
+            return (Vec::new(), HashMap::new());
+        }
+        let prototypes = self.graphics.virtual_prototypes();
+        let display_offset = self.grid.display_offset();
+        let mut origins = HashMap::<PlacementHandle, Point>::new();
+        let mut placeholders = Vec::new();
+        let lines = if required.is_empty() {
+            -(display_offset as i32)..self.screen_lines() as i32 - display_offset as i32
+        } else {
+            self.grid.topmost_line().0..self.screen_lines() as i32
+        };
+        for line in lines {
+            let mut previous = None;
+            for column in 0..self.columns() {
+                let point = Point::new(Line(line), Column(column));
+                let Some(placeholder) = decode_placeholder(&self.grid[point], previous) else {
+                    previous = None;
+                    continue;
+                };
+                previous = Some(placeholder);
+                let key = (placeholder.image_id, placeholder.placement_id);
+                let Some(handle) = prototypes.get(&key).copied() else {
+                    continue;
+                };
+                let Some((columns, rows)) = self.graphics.virtual_placement_span(handle) else {
+                    continue;
+                };
+                if u32::from(placeholder.column) >= columns || u32::from(placeholder.row) >= rows {
+                    continue;
+                }
+                if required.contains(&handle) {
+                    origins
+                        .entry(handle)
+                        .and_modify(|origin| {
+                            origin.line = origin.line.min(point.line);
+                            origin.column = origin.column.min(point.column);
+                        })
+                        .or_insert(point);
+                }
+                if !collect_visible {
+                    continue;
+                }
+                let Some(viewport_point) = point_to_viewport(display_offset, point) else {
+                    continue;
+                };
+                if viewport_point.line >= self.screen_lines() {
+                    continue;
+                }
+                let Some(prototype) = self.graphics.renderable_for_virtual(handle) else {
+                    continue;
+                };
+                placeholders.push(RenderablePlaceholder {
+                    point: viewport_point,
+                    row: placeholder.row,
+                    column: placeholder.column,
+                    prototype,
+                });
+            }
+        }
+        (placeholders, origins)
+    }
+
+    /// Graphics state paired with the active grid.
+    #[cfg(test)]
+    pub(crate) fn graphics(&self) -> &GraphicsState {
+        &self.graphics
+    }
+
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    fn graphics_response(
+        &self,
+        command: &GraphicsCommand,
+        result: Result<Option<std::num::NonZeroU32>, GraphicsError>,
+    ) where
+        T: EventListener,
+    {
+        let should_respond =
+            command.image_id.unwrap_or(0) != 0 || command.image_number.unwrap_or(0) != 0;
+        if !should_respond {
+            return;
+        }
+
+        let quiet = command.quiet.unwrap_or(0);
+        let message = match result {
+            Ok(_) if quiet >= 1 => return,
+            Ok(_) => "OK",
+            Err(_) if quiet >= 2 => return,
+            Err(error) => error.protocol_message(),
+        };
+        let image_id = result
+            .ok()
+            .flatten()
+            .map(u32::from)
+            .or(command.image_id)
+            .filter(|image_id| *image_id != 0);
+        let mut response = String::from("\x1b_G");
+        let mut separator = "";
+        if let Some(image_id) = image_id {
+            response.push_str(&format!("i={image_id}"));
+            separator = ",";
+        }
+        if let Some(number) = command.image_number.filter(|number| *number != 0) {
+            response.push_str(&format!("{separator}I={number}"));
+            separator = ",";
+        }
+        if let Some(placement) = command.placement_id.filter(|placement| *placement != 0) {
+            response.push_str(&format!("{separator}p={placement}"));
+            separator = ",";
+        }
+        if command.action == Some(GraphicsAction::TransmitFrame) {
+            if let Some(frame) = command.rows {
+                response.push_str(&format!("{separator}r={frame}"));
+            }
+        }
+        response.push(';');
+        response.push_str(message);
+        response.push_str("\x1b\\");
+        self.event_proxy.send_event(Event::PtyWrite(response));
+    }
+
     /// Access to the raw grid data structure.
     pub fn grid(&self) -> &Grid<Cell> {
         &self.grid
@@ -649,6 +1205,14 @@ impl<T> Term<T> {
     /// Mutable access to the raw grid data structure.
     pub fn grid_mut(&mut self) -> &mut Grid<Cell> {
         &mut self.grid
+    }
+
+    /// Update cell pixel dimensions and recompute native classic placement footprints.
+    pub fn set_cell_dimensions(&mut self, width: u16, height: u16) {
+        self.cell_width = width.max(1);
+        self.cell_height = height.max(1);
+        self.graphics.set_cell_dimensions(self.cell_width, self.cell_height);
+        self.inactive_graphics.set_cell_dimensions(self.cell_width, self.cell_height);
     }
 
     /// Resize terminal to new dimensions.
@@ -674,8 +1238,24 @@ impl<T> Term<T> {
         self.vi_mode_cursor.point.line += delta;
 
         let is_alt = self.mode.contains(TermMode::ALT_SCREEN);
-        self.grid.resize(!is_alt, num_lines, num_cols);
-        self.inactive_grid.resize(is_alt, num_lines, num_cols);
+        resize_grid_with_graphics(
+            &mut self.grid,
+            &mut self.graphics,
+            Some(&mut self.deferred_graphics_anchor),
+            !is_alt,
+            num_lines,
+            num_cols,
+        );
+        resize_grid_with_graphics(
+            &mut self.inactive_grid,
+            &mut self.inactive_graphics,
+            None,
+            is_alt,
+            num_lines,
+            num_cols,
+        );
+        self.graphics.set_visible_lines(num_lines);
+        self.inactive_graphics.set_visible_lines(num_lines);
 
         // Invalidate selection and tabs only when necessary.
         if old_cols != num_cols {
@@ -721,6 +1301,7 @@ impl<T> Term<T> {
 
             // Reset alternate screen contents.
             self.inactive_grid.reset_region(..);
+            self.inactive_graphics.clear();
         }
 
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
@@ -729,6 +1310,7 @@ impl<T> Term<T> {
         self.set_keyboard_mode(keyboard_mode, KeyboardModesApplyBehavior::Replace);
 
         mem::swap(&mut self.grid, &mut self.inactive_grid);
+        mem::swap(&mut self.graphics, &mut self.inactive_graphics);
         self.mode ^= TermMode::ALT_SCREEN;
         self.selection = None;
         self.mark_fully_damaged();
@@ -757,7 +1339,10 @@ impl<T> Term<T> {
             *line = cmp::min(*line + lines, region.end - 1);
         }
 
-        // Scroll between origin and bottom
+        // Scroll between origin and bottom.
+        let whole_screen =
+            region.start == Line(0) && region.end == Line(self.screen_lines() as i32);
+        self.graphics.scroll_down(&region, lines, whole_screen);
         self.grid.scroll_down(&region, lines);
         self.mark_fully_damaged();
     }
@@ -777,7 +1362,10 @@ impl<T> Term<T> {
         // Scroll selection.
         self.selection = self.selection.take().and_then(|s| s.rotate(self, &region, lines as i32));
 
+        let whole_screen =
+            region.start == Line(0) && region.end == Line(self.screen_lines() as i32);
         self.grid.scroll_up(&region, lines);
+        self.graphics.scroll_up(&region, lines, self.history_size(), whole_screen);
 
         // Scroll vi mode cursor.
         let viewport_top = Line(-(self.grid.display_offset() as i32));
@@ -1057,6 +1645,27 @@ impl<T> Dimensions for Term<T> {
 }
 
 impl<T: EventListener> Handler for Term<T> {
+    fn apc_start(&mut self) {
+        self.graphics_parser.start();
+    }
+
+    fn apc_put(&mut self, byte: u8) {
+        self.graphics_parser.put(byte);
+    }
+
+    fn apc_end(&mut self) -> bool {
+        if let Some(command) = self.graphics_parser.end() {
+            self.graphics_command = Some(command);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apc_abort(&mut self) {
+        self.graphics_parser.abort();
+    }
+
     /// A character to be displayed.
     #[inline(never)]
     fn input(&mut self, c: char) {
@@ -1786,6 +2395,14 @@ impl<T: EventListener> Handler for Term<T> {
                 self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
             },
             ansi::ClearMode::All => {
+                let visible_lines = Line(0)..Line(screen_lines as i32);
+                let (_, origins) = self.graphics_placeholder_state(false);
+                let _ = self.graphics.delete_with_virtual_origins(
+                    &GraphicsCommand { action: Some(GraphicsAction::Delete), ..Default::default() },
+                    self.grid.cursor.point,
+                    visible_lines,
+                    &origins,
+                );
                 if self.mode.contains(TermMode::ALT_SCREEN) {
                     self.grid.reset_region(..);
                 } else {
@@ -1848,6 +2465,15 @@ impl<T: EventListener> Handler for Term<T> {
         self.vi_mode_cursor = Default::default();
         self.keyboard_mode_stack = Default::default();
         self.inactive_keyboard_mode_stack = Default::default();
+        self.graphics.clear();
+        self.inactive_graphics.clear();
+        self.graphics_parser.abort();
+        self.graphics_command = None;
+        self.pending_graphics_transmission = None;
+        self.deferred_graphics_anchor = None;
+        if self.graphics_processing {
+            self.cancel_graphics_processing = true;
+        }
 
         // Preserve vi mode across resets.
         self.mode &= TermMode::VI;
@@ -2265,6 +2891,13 @@ impl<T: EventListener> Handler for Term<T> {
     }
 
     #[inline]
+    fn cell_size_pixels(&mut self) {
+        self.event_proxy.send_event(Event::TextAreaSizeRequest(Arc::new(move |window_size| {
+            format!("\x1b[6;{};{}t", window_size.cell_height, window_size.cell_width)
+        })));
+    }
+
+    #[inline]
     fn text_area_size_chars(&mut self) {
         let text = format!("\x1b[8;{};{}t", self.screen_lines(), self.columns());
         self.event_proxy.send_event(Event::PtyWrite(text));
@@ -2506,9 +3139,18 @@ pub mod test {
 
 #[cfg(test)]
 mod tests {
+    mod graphics_protocol;
+
     use super::*;
 
+    use std::hint::black_box;
     use std::mem;
+    use std::num::NonZeroU32;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as Base64;
 
     use crate::event::VoidListener;
     use crate::grid::{Grid, Scroll};
@@ -2517,6 +3159,1333 @@ mod tests {
     use crate::term::cell::{Cell, Flags};
     use crate::term::test::{TermSize, mock_term};
     use crate::vte::ansi::{self, CharsetIndex, Handler, StandardCharset};
+
+    #[derive(Clone, Default)]
+    struct RecordingListener(Arc<Mutex<Vec<String>>>);
+
+    impl EventListener for RecordingListener {
+        fn send_event(&self, event: Event) {
+            if let Event::PtyWrite(response) = event {
+                self.0.lock().unwrap().push(response);
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct GeometryListener(Arc<Mutex<Vec<String>>>);
+
+    fn commit_processed<T: EventListener>(term: &mut Term<T>, command: ProcessedCommand) {
+        let mut prepared = Some(PreparedGraphics::Command(command));
+        while let Some(current) = prepared {
+            prepared = term.commit_deferred_graphics(current).map(DeferredGraphics::process);
+        }
+    }
+
+    fn process_deferred<T: EventListener>(term: &mut Term<T>) {
+        let mut work = term.take_deferred_graphics();
+        while let Some(current) = work {
+            work = term.commit_deferred_graphics(current.process());
+        }
+    }
+
+    fn process_request_for_test<T>(term: &Term<T>, request: GraphicsRequest) -> ProcessedCommand {
+        let limit = request.command().map_or(term.config.graphics.storage_limit, |command| {
+            term.graphics.decode_limit(command)
+        });
+        crate::graphics::process_request(request, limit, term.config.graphics.local_transmission)
+    }
+
+    fn process_parsed(
+        parsed: Result<ParsedCommand, GraphicsError>,
+        storage_limit: usize,
+        local_transmission: bool,
+    ) -> ProcessedCommand {
+        let request = match parsed {
+            Ok(ParsedCommand { command, payload }) => {
+                GraphicsRequest::Command { command, payload: EncodedPayload::Single(payload) }
+            },
+            Err(error) => GraphicsRequest::Invalid { command: None, error },
+        };
+        crate::graphics::process_request(request, storage_limit, local_transmission)
+    }
+
+    impl EventListener for GeometryListener {
+        fn send_event(&self, event: Event) {
+            let response = match event {
+                Event::PtyWrite(response) => Some(response),
+                Event::TextAreaSizeRequest(request) => Some(request(crate::event::WindowSize {
+                    num_lines: 10,
+                    num_cols: 5,
+                    cell_width: 8,
+                    cell_height: 16,
+                })),
+                _ => None,
+            };
+            if let Some(response) = response {
+                self.0.lock().unwrap().push(response);
+            }
+        }
+    }
+
+    fn measurement_direct_chunks(format: crate::graphics::Format, width: u32, height: u32) {
+        const RAW_CHUNK_BYTES: usize = 96 * 1024;
+
+        let channels = if format == crate::graphics::Format::Rgb { 3 } else { 4 };
+        let raw_bytes =
+            usize::try_from(width).unwrap() * usize::try_from(height).unwrap() * channels;
+        let storage_bytes = raw_bytes / channels * 4;
+        let size = TermSize::new(80, 24);
+        let config = Config {
+            graphics: GraphicsConfig { storage_limit: storage_bytes, local_transmission: true },
+            ..Default::default()
+        };
+        let mut term = Term::new(config, &size, VoidListener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        let mut remaining = raw_bytes;
+        let mut first = true;
+        let start = Instant::now();
+
+        while remaining != 0 {
+            let chunk_bytes = remaining.min(RAW_CHUNK_BYTES);
+            remaining -= chunk_bytes;
+            let payload = Base64.encode(vec![0x7f; chunk_bytes]);
+            let control = if first {
+                first = false;
+                format!(
+                    "\u{1b}_Ga=t,f={},s={width},v={height},m={};",
+                    if format == crate::graphics::Format::Rgb { 24 } else { 32 },
+                    u8::from(remaining != 0),
+                )
+            } else {
+                format!("\u{1b}_Gm={};", u8::from(remaining != 0))
+            };
+            let input = format!("{control}{payload}\u{1b}\\");
+            let consumed = parser.advance_until_terminated(&mut term, input.as_bytes());
+            assert!(consumed > 0 && consumed <= input.len());
+            let request = term.take_graphics_request();
+            if remaining == 0 {
+                let request = request.expect("final chunk must complete the request");
+                let processed = process_request_for_test(&term, request);
+                term.commit_graphics_command(processed);
+            } else {
+                assert!(request.is_none());
+            }
+            parser.advance(&mut term, &input.as_bytes()[consumed..]);
+        }
+
+        let elapsed = start.elapsed().as_nanos();
+        assert_eq!(black_box(term.graphics.used_bytes()), storage_bytes);
+        println!("KGP_MEASUREMENT elapsed_ns={elapsed}");
+    }
+
+    #[test]
+    #[ignore = "working-set measurement"]
+    fn measurement_direct_rgba_64_mib() {
+        measurement_direct_chunks(crate::graphics::Format::Rgba, 4096, 4096);
+    }
+
+    #[test]
+    #[ignore = "working-set measurement"]
+    fn measurement_direct_rgb_64_mib() {
+        measurement_direct_chunks(crate::graphics::Format::Rgb, 4096, 5461);
+    }
+
+    fn measurement_animation_term() -> Term<VoidListener> {
+        let side = 4096;
+        let bytes = usize::try_from(side * side * 4).unwrap();
+        let size = TermSize::new(80, 24);
+        let config = Config {
+            graphics: GraphicsConfig { storage_limit: bytes * 4, local_transmission: true },
+            ..Default::default()
+        };
+        let mut term = Term::new(config, &size, VoidListener);
+        term.graphics
+            .store(
+                &GraphicsCommand { image_id: Some(1), ..Default::default() },
+                crate::graphics::PixelBuffer::from_rgba(side, side, Arc::from(vec![0x11; bytes])),
+            )
+            .unwrap();
+        term
+    }
+
+    #[test]
+    #[ignore = "terminal lock-duration measurement"]
+    fn measurement_animation_insert_4096_square() {
+        let side = 4096;
+        let bytes = usize::try_from(side * side * 4).unwrap();
+        let terminal = crate::sync::FairMutex::new(measurement_animation_term());
+        let processed = ProcessedCommand::Decoded {
+            command: GraphicsCommand {
+                action: Some(GraphicsAction::TransmitFrame),
+                image_id: Some(1),
+                ..Default::default()
+            },
+            image: crate::graphics::PixelBuffer::from_rgba(
+                side,
+                side,
+                Arc::from(vec![0x22; bytes]),
+            ),
+        };
+
+        let start = Instant::now();
+        let work = terminal
+            .lock_unfair()
+            .commit_deferred_graphics(PreparedGraphics::Command(processed))
+            .unwrap();
+        let mut elapsed = start.elapsed().as_nanos();
+        let prepared = work.process();
+        let start = Instant::now();
+        terminal.lock_unfair().commit_deferred_graphics(prepared);
+        elapsed += start.elapsed().as_nanos();
+        assert_eq!(black_box(terminal.lock_unfair().graphics.used_bytes()), bytes * 2);
+        println!("KGP_MEASUREMENT elapsed_ns={elapsed}");
+    }
+
+    #[test]
+    #[ignore = "terminal lock-duration measurement"]
+    fn measurement_animation_compose_4096_square() {
+        let side = 4096;
+        let bytes = usize::try_from(side * side * 4).unwrap();
+        let mut term = measurement_animation_term();
+        term.graphics
+            .store_frame(
+                &GraphicsCommand { image_id: Some(1), ..Default::default() },
+                crate::graphics::PixelBuffer::from_rgba(side, side, Arc::from(vec![0x22; bytes])),
+            )
+            .unwrap();
+        let terminal = crate::sync::FairMutex::new(term);
+        let processed = ProcessedCommand::Metadata(GraphicsCommand {
+            action: Some(GraphicsAction::ComposeFrame),
+            image_id: Some(1),
+            rows: Some(2),
+            columns: Some(1),
+            cursor_policy: Some(1),
+            ..Default::default()
+        });
+
+        let start = Instant::now();
+        let work = terminal
+            .lock_unfair()
+            .commit_deferred_graphics(PreparedGraphics::Command(processed))
+            .unwrap();
+        let mut elapsed = start.elapsed().as_nanos();
+        let prepared = work.process();
+        let start = Instant::now();
+        terminal.lock_unfair().commit_deferred_graphics(prepared);
+        elapsed += start.elapsed().as_nanos();
+        assert_eq!(black_box(terminal.lock_unfair().graphics.used_bytes()), bytes * 2);
+        println!("KGP_MEASUREMENT elapsed_ns={elapsed}");
+    }
+
+    fn measurement_placeholder_cell(placement_id: Option<u8>) -> Cell {
+        let mut cell = Cell {
+            c: crate::graphics::PLACEHOLDER,
+            fg: ansi::Color::Indexed(1),
+            ..Default::default()
+        };
+        cell.set_underline_color(placement_id.map(ansi::Color::Indexed));
+        cell.push_zerowidth('\u{0305}');
+        cell
+    }
+
+    fn measurement_snapshot(term: &Term<VoidListener>) -> usize {
+        let snapshot = term.graphics_render_snapshot();
+        snapshot.classic.len() + snapshot.placeholders.len()
+    }
+
+    fn measurement_history_term(mode: &str) -> Term<VoidListener> {
+        let size = TermSize::new(1, 24);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        term.grid = Grid::new(24, 1, 100_000);
+        term.grid.scroll_up(&(Line(0)..Line(24)), 100_000);
+        if mode == "none" {
+            return term;
+        }
+
+        let placement_id = (mode == "relative").then_some(1);
+        let parent = GraphicsCommand {
+            image_id: Some(1),
+            placement_id: placement_id.map(u32::from),
+            unicode_placeholder: Some(1),
+            columns: Some(1),
+            rows: Some(1),
+            ..Default::default()
+        };
+        term.graphics
+            .store(&parent, crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])))
+            .unwrap();
+        term.graphics.place_for_test(&parent, Point::default()).unwrap();
+        let placeholder = measurement_placeholder_cell(placement_id);
+        let top = term.grid.topmost_line();
+        term.grid[top][Column(0)] = placeholder.clone();
+        term.grid[Line(0)][Column(0)] = placeholder;
+
+        if mode == "relative" {
+            let child = GraphicsCommand { image_id: Some(2), ..Default::default() };
+            term.graphics
+                .store(
+                    &child,
+                    crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([5, 6, 7, 8])),
+                )
+                .unwrap();
+            term.graphics
+                .place_for_test(
+                    &GraphicsCommand {
+                        image_id: Some(2),
+                        parent_image_id: Some(1),
+                        parent_placement_id: Some(1),
+                        ..Default::default()
+                    },
+                    Point::default(),
+                )
+                .unwrap();
+        }
+        term
+    }
+
+    fn run_history_measurement(mode: &str) {
+        let term = measurement_history_term(mode);
+        let start = Instant::now();
+        let count = black_box(measurement_snapshot(&term));
+        let elapsed = start.elapsed().as_nanos();
+        assert_eq!(
+            count,
+            if mode == "none" {
+                0
+            } else if mode == "relative" {
+                2
+            } else {
+                1
+            }
+        );
+        println!("KGP_MEASUREMENT elapsed_ns={elapsed}");
+    }
+
+    #[test]
+    #[ignore = "snapshot scaling measurement"]
+    fn measurement_history_none_100000_lines() {
+        run_history_measurement("none");
+    }
+
+    #[test]
+    #[ignore = "snapshot scaling measurement"]
+    fn measurement_history_virtual_100000_lines() {
+        run_history_measurement("virtual");
+    }
+
+    #[test]
+    #[ignore = "snapshot scaling measurement"]
+    fn measurement_history_relative_100000_lines() {
+        run_history_measurement("relative");
+    }
+
+    #[test]
+    fn graphics_snapshot_indexes_virtual_identity_and_excludes_anonymous_images() {
+        let size = TermSize::new(3, 2);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let image = GraphicsCommand { image_id: Some(1), ..Default::default() };
+        term.graphics
+            .store(&image, crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])))
+            .unwrap();
+        for placement_id in [1, 2] {
+            term.graphics
+                .place_for_test(
+                    &GraphicsCommand {
+                        image_id: Some(1),
+                        placement_id: Some(placement_id),
+                        unicode_placeholder: Some(1),
+                        columns: Some(3),
+                        rows: Some(2),
+                        ..Default::default()
+                    },
+                    Point::default(),
+                )
+                .unwrap();
+        }
+        term.grid[Line(0)][Column(0)] = measurement_placeholder_cell(None);
+        term.grid[Line(0)][Column(1)] = measurement_placeholder_cell(Some(2));
+
+        let snapshot = term.graphics_render_snapshot();
+        assert_eq!(snapshot.placeholders.len(), 2);
+        assert!(
+            snapshot.placeholders[0].prototype.creation_serial
+                < snapshot.placeholders[1].prototype.creation_serial
+        );
+        assert_eq!(snapshot.placeholders[0].point, Point::new(0, Column(0)));
+        assert_eq!(snapshot.placeholders[1].point, Point::new(0, Column(1)));
+
+        let anonymous = GraphicsCommand {
+            unicode_placeholder: Some(1),
+            columns: Some(1),
+            rows: Some(1),
+            ..Default::default()
+        };
+        term.graphics
+            .store_and_place(
+                &anonymous,
+                crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([5, 6, 7, 8])),
+                Point::default(),
+                1,
+                1,
+            )
+            .unwrap();
+        assert_eq!(term.graphics_render_snapshot().placeholders.len(), 2);
+    }
+
+    #[test]
+    fn graphics_snapshot_scans_history_only_for_required_relative_roots() {
+        let size = TermSize::new(6, 2);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        term.grid = Grid::new(2, 6, 4);
+        term.grid.scroll_up(&(Line(0)..Line(2)), 4);
+        let parent = GraphicsCommand {
+            image_id: Some(1),
+            placement_id: Some(1),
+            unicode_placeholder: Some(1),
+            columns: Some(6),
+            rows: Some(2),
+            ..Default::default()
+        };
+        term.graphics
+            .store(&parent, crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])))
+            .unwrap();
+        term.graphics.place_for_test(&parent, Point::default()).unwrap();
+        let child = GraphicsCommand { image_id: Some(2), ..Default::default() };
+        term.graphics
+            .store(&child, crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([5, 6, 7, 8])))
+            .unwrap();
+        term.graphics
+            .place_for_test(
+                &GraphicsCommand {
+                    image_id: Some(2),
+                    parent_image_id: Some(1),
+                    parent_placement_id: Some(1),
+                    ..Default::default()
+                },
+                Point::default(),
+            )
+            .unwrap();
+        let top = term.grid.topmost_line();
+        term.grid[top][Column(5)] = measurement_placeholder_cell(Some(1));
+        term.grid[top + 1i32][Column(2)] = measurement_placeholder_cell(Some(1));
+
+        let snapshot = term.graphics_render_snapshot();
+        assert_eq!(snapshot.classic.len(), 1);
+        assert_eq!(snapshot.classic[0].line, top);
+        assert_eq!(snapshot.classic[0].column, 2);
+
+        term.graphics = GraphicsState::new(4);
+        term.graphics
+            .store(&parent, crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])))
+            .unwrap();
+        term.graphics.place_for_test(&parent, Point::default()).unwrap();
+        term.grid.scroll_display(Scroll::Top);
+        let snapshot = term.graphics_render_snapshot();
+        assert_eq!(snapshot.placeholders[0].point.line, 0);
+    }
+
+    #[test]
+    fn graphics_snapshot_no_graphics_fast_path_is_empty() {
+        let term = Term::new(Config::default(), &TermSize::new(3, 2), VoidListener);
+        let snapshot = term.graphics_render_snapshot();
+        assert!(snapshot.classic.is_empty());
+        assert!(snapshot.placeholders.is_empty());
+    }
+
+    #[test]
+    #[ignore = "snapshot scaling measurement"]
+    fn measurement_65536_virtual_placements() {
+        let size = TermSize::new(80, 24);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let image = GraphicsCommand { image_id: Some(1), ..Default::default() };
+        term.graphics
+            .store(&image, crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])))
+            .unwrap();
+        for placement_id in 1..=65_536 {
+            term.graphics
+                .place_for_test(
+                    &GraphicsCommand {
+                        image_id: Some(1),
+                        placement_id: Some(placement_id),
+                        unicode_placeholder: Some(1),
+                        columns: Some(80),
+                        rows: Some(24),
+                        ..Default::default()
+                    },
+                    Point::default(),
+                )
+                .unwrap();
+        }
+        for line in 0..24 {
+            for column in 0..80 {
+                term.grid[Line(line)][Column(column)] = measurement_placeholder_cell(None);
+            }
+        }
+
+        let start = Instant::now();
+        assert_eq!(black_box(measurement_snapshot(&term)), 80 * 24);
+        let elapsed = start.elapsed().as_nanos();
+        println!("KGP_MEASUREMENT elapsed_ns={elapsed}");
+    }
+
+    #[test]
+    fn font_changes_refresh_native_footprints_in_both_buffers() {
+        let mut term = Term::new(Config::default(), &TermSize::new(80, 24), VoidListener);
+        term.set_cell_dimensions(1, 1);
+        for alternate in [false, true] {
+            if alternate {
+                term.swap_alt();
+            }
+            term.commit_graphics_command(ProcessedCommand::Decoded {
+                command: GraphicsCommand {
+                    action: Some(GraphicsAction::TransmitAndPlace),
+                    image_id: Some(1),
+                    cursor_policy: Some(1),
+                    ..Default::default()
+                },
+                image: crate::graphics::PixelBuffer::from_rgba(3, 2, Arc::from([255; 24])),
+            });
+        }
+        term.set_cell_dimensions(10, 20);
+        for _ in 0..2 {
+            for (column, remaining) in [(2, 1), (1, 0)] {
+                term.commit_graphics_command(ProcessedCommand::Metadata(GraphicsCommand {
+                    action: Some(GraphicsAction::Delete),
+                    delete: Some(crate::graphics::DeleteTarget(b'p')),
+                    x: Some(column),
+                    y: Some(1),
+                    ..Default::default()
+                }));
+                assert_eq!(term.graphics.placements().count(), remaining);
+            }
+            term.swap_alt();
+        }
+    }
+
+    #[test]
+    fn graphics_geometry_queries_report_pixels_and_cells() {
+        let size = TermSize::new(5, 10);
+        let listener = GeometryListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(Config::default(), &size, listener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+
+        parser.advance(&mut term, b"\x1b[14t\x1b[16t\x1b[18t");
+
+        assert_eq!(responses.lock().unwrap().as_slice(), [
+            "\x1b[4;160;40t",
+            "\x1b[6;16;8t",
+            "\x1b[8;10;5t"
+        ]);
+    }
+
+    #[test]
+    fn malformed_kitty_command_without_identity_is_silent() {
+        let size = TermSize::new(5, 10);
+        let config = Config { graphics: GraphicsConfig::default(), ..Default::default() };
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(config, &size, listener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        let _consumed = parser.advance_until_terminated(&mut term, b"\x1b_Gi=invalid\x1b\\");
+        let command = term.graphics_command.take().unwrap();
+        term.commit_graphics_command(process_parsed(command, 4, true));
+
+        assert!(responses.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn kitty_apc_accepts_eight_bit_string_terminator() {
+        let size = TermSize::new(5, 10);
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(Config::default(), &size, listener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        let input = b"\x1b_Gi=35,f=32,s=1,v=1;AQIDBA==\x9c";
+
+        let consumed = parser.advance_until_terminated(&mut term, input);
+        let request = term.take_graphics_request().unwrap();
+        let processed = process_request_for_test(&term, request);
+        term.commit_graphics_command(processed);
+
+        assert_eq!(consumed, input.len());
+        assert_eq!(responses.lock().unwrap().as_slice(), ["\x1b_Gi=35;OK\x1b\\"]);
+    }
+
+    #[test]
+    fn short_kitty_payload_returns_enodata_with_response_image_id() {
+        let size = TermSize::new(5, 10);
+        let config = Config { graphics: GraphicsConfig::default(), ..Default::default() };
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(config, &size, listener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        let _consumed =
+            parser.advance_until_terminated(&mut term, b"\x1b_Gi=31,f=24,s=1,v=1;AQI=\x1b\\");
+        let command = term.graphics_command.take().unwrap();
+        term.commit_graphics_command(process_parsed(command, 4, true));
+
+        assert_eq!(responses.lock().unwrap().as_slice(), ["\x1b_Gi=31;ENODATA\x1b\\"]);
+    }
+
+    #[test]
+    fn unsupported_kitty_format_preserves_response_image_id() {
+        let size = TermSize::new(5, 10);
+        let config = Config { graphics: GraphicsConfig::default(), ..Default::default() };
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(config, &size, listener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        let _consumed =
+            parser.advance_until_terminated(&mut term, b"\x1b_Gi=31,f=42,s=1,v=1;AAAA\x1b\\");
+        let command = term.graphics_command.take().unwrap();
+        term.commit_graphics_command(process_parsed(command, 4, true));
+
+        assert_eq!(responses.lock().unwrap().as_slice(), ["\x1b_Gi=31;EINVAL\x1b\\"]);
+    }
+
+    #[test]
+    fn frame_decode_error_precedes_missing_target() {
+        let size = TermSize::new(5, 10);
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(Config::default(), &size, listener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+
+        parser.advance(&mut term, b"\x1b_Ga=f,i=999,f=32,s=1,v=1;%%%\x1b\\");
+        process_deferred(&mut term);
+
+        assert_eq!(responses.lock().unwrap().as_slice(), ["\x1b_Gi=999;EBADPNG\x1b\\"]);
+    }
+
+    #[test]
+    fn kitty_frame_response_includes_created_frame_number() {
+        let size = TermSize::new(5, 10);
+        let config = Config { graphics: GraphicsConfig::default(), ..Default::default() };
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(config, &size, listener);
+        term.graphics
+            .store(
+                &GraphicsCommand { image_id: Some(1), ..Default::default() },
+                crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])),
+            )
+            .unwrap();
+
+        commit_processed(&mut term, ProcessedCommand::Decoded {
+            command: GraphicsCommand {
+                action: Some(GraphicsAction::TransmitFrame),
+                image_id: Some(1),
+                ..Default::default()
+            },
+            image: crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([5, 6, 7, 8])),
+        });
+
+        assert_eq!(responses.lock().unwrap().as_slice(), ["\x1b_Gi=1,r=2;OK\x1b\\"]);
+        responses.lock().unwrap().clear();
+
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        parser.advance(&mut term, b"\x1b_Ga=f,i=1,f=32,s=1,v=1,m=1;BQYH\x1b\\");
+        assert!(term.take_graphics_request().is_none());
+        parser.advance(&mut term, b"\x1b_Gm=0;CA==\x1b\\");
+        process_deferred(&mut term);
+        assert_eq!(responses.lock().unwrap().as_slice(), ["\x1b_Gi=1,r=3;OK\x1b\\"]);
+    }
+
+    #[test]
+    fn kitty_animation_control_only_responds_to_errors() {
+        let size = TermSize::new(5, 10);
+        let config = Config { graphics: GraphicsConfig::default(), ..Default::default() };
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(config, &size, listener);
+        term.graphics
+            .store(
+                &GraphicsCommand { image_id: Some(1), ..Default::default() },
+                crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])),
+            )
+            .unwrap();
+
+        term.commit_graphics_command(ProcessedCommand::Metadata(GraphicsCommand {
+            action: Some(GraphicsAction::Animate),
+            image_id: Some(1),
+            width: Some(3),
+            ..Default::default()
+        }));
+        assert!(responses.lock().unwrap().is_empty());
+
+        term.commit_graphics_command(ProcessedCommand::Metadata(GraphicsCommand {
+            action: Some(GraphicsAction::Animate),
+            image_id: Some(9),
+            width: Some(3),
+            ..Default::default()
+        }));
+        assert_eq!(
+            responses.lock().unwrap().as_slice(),
+            ["\x1b_Gi=9;ENOENT:image not found\x1b\\"]
+        );
+    }
+
+    #[test]
+    fn kitty_query_response_precedes_later_device_attributes() {
+        let size = TermSize::new(5, 10);
+        let config = Config { graphics: GraphicsConfig::default(), ..Default::default() };
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(config, &size, listener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        let input = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+
+        let consumed = parser.advance_until_terminated(&mut term, input);
+        let command = term.graphics_command.take().unwrap();
+        term.commit_graphics_command(process_parsed(
+            command,
+            term.config.graphics.storage_limit,
+            term.config.graphics.local_transmission,
+        ));
+        parser.advance(&mut term, &input[consumed..]);
+
+        let responses = responses.lock().unwrap();
+        assert_eq!(responses[0], "\x1b_Gi=31;OK\x1b\\");
+        assert!(responses[1].starts_with("\x1b[?"));
+    }
+
+    #[test]
+    fn synchronized_updates_preserve_graphics_transactions_and_response_order() {
+        let size = TermSize::new(5, 10);
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(Config::default(), &size, listener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        let mut input = &b"\x1b[?2026h\
+            \x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\
+            \x1b_Ga=t,i=44,f=32,s=1,v=1,m=1;AQID\x1b\\\
+            \x1b_Gm=0;BA==\x1b\\\
+            \x1b_Ga=p,i=44,p=2,C=1;\x1b\\\
+            \x1b[?2026l"[..];
+
+        while !input.is_empty() || parser.has_pending_input() {
+            let consumed = parser.advance_until_terminated(&mut term, input);
+            input = &input[consumed..];
+            process_deferred(&mut term);
+        }
+
+        let responses = responses.lock().unwrap();
+        assert_eq!(responses[0], "\x1b_Gi=31;OK\x1b\\");
+        assert!(responses[1].starts_with("\x1b[?"));
+        assert_eq!(responses[2], "\x1b_Gi=44;OK\x1b\\");
+        assert_eq!(responses[3], "\x1b_Gi=44,p=2;OK\x1b\\");
+        assert!(term.graphics().has_classic_placements());
+    }
+
+    #[test]
+    fn graphics_responses_do_not_invent_zero_image_ids() {
+        let size = TermSize::new(5, 10);
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(Config::default(), &size, listener);
+
+        term.commit_graphics_command(ProcessedCommand::Error {
+            command: Some(GraphicsCommand { image_number: Some(7), ..Default::default() }),
+            error: GraphicsError::Invalid,
+        });
+        term.commit_graphics_command(ProcessedCommand::Decoded {
+            command: GraphicsCommand { action: Some(GraphicsAction::Query), ..Default::default() },
+            image: crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])),
+        });
+
+        assert_eq!(responses.lock().unwrap().as_slice(), ["\x1b_GI=7;EINVAL\x1b\\"]);
+    }
+
+    #[test]
+    fn kitty_queries_quiet_levels_and_response_identity_follow_protocol() {
+        let size = TermSize::new(5, 10);
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(Config::default(), &size, listener);
+        let original = GraphicsCommand { image_id: Some(31), ..Default::default() };
+        term.graphics
+            .store(
+                &original,
+                crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])),
+            )
+            .unwrap();
+
+        term.commit_graphics_command(ProcessedCommand::Decoded {
+            command: GraphicsCommand {
+                action: Some(GraphicsAction::Query),
+                image_id: Some(31),
+                ..Default::default()
+            },
+            image: crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([9, 9, 9, 9])),
+        });
+        assert_eq!(
+            term.graphics.image_by_id(NonZeroU32::new(31).unwrap()).unwrap().pixels().bytes(),
+            &[1, 2, 3, 4]
+        );
+
+        term.commit_graphics_command(ProcessedCommand::Decoded {
+            command: GraphicsCommand {
+                image_number: Some(93),
+                quiet: Some(1),
+                ..Default::default()
+            },
+            image: crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([5, 6, 7, 8])),
+        });
+        term.commit_graphics_command(ProcessedCommand::Error {
+            command: Some(GraphicsCommand {
+                image_id: Some(9),
+                quiet: Some(2),
+                ..Default::default()
+            }),
+            error: GraphicsError::Invalid,
+        });
+        assert_eq!(responses.lock().unwrap().as_slice(), ["\x1b_Gi=31;OK\x1b\\"]);
+
+        term.commit_graphics_command(ProcessedCommand::Decoded {
+            command: GraphicsCommand { image_number: Some(94), ..Default::default() },
+            image: crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([5, 6, 7, 8])),
+        });
+        let generated = term.graphics.newest_by_number(94).unwrap().external_id().unwrap().get();
+        assert_eq!(
+            responses.lock().unwrap().last().unwrap(),
+            &format!("\x1b_Gi={generated},I=94;OK\x1b\\")
+        );
+
+        term.commit_graphics_command(ProcessedCommand::Metadata(GraphicsCommand {
+            action: Some(GraphicsAction::Place),
+            image_id: Some(31),
+            placement_id: Some(7),
+            ..Default::default()
+        }));
+        term.commit_graphics_command(ProcessedCommand::Metadata(GraphicsCommand {
+            action: Some(GraphicsAction::Place),
+            image_id: Some(404),
+            placement_id: Some(8),
+            ..Default::default()
+        }));
+        let recorded = responses.lock().unwrap();
+        assert_eq!(recorded[recorded.len() - 2], "\x1b_Gi=31,p=7;OK\x1b\\");
+        assert_eq!(recorded[recorded.len() - 1], "\x1b_Gi=404,p=8;ENOENT:image not found\x1b\\");
+        let response_count = recorded.len();
+        drop(recorded);
+
+        term.commit_graphics_command(ProcessedCommand::Decoded {
+            command: GraphicsCommand::default(),
+            image: crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 1, 1, 1])),
+        });
+        assert_eq!(responses.lock().unwrap().len(), response_count);
+
+        term.commit_graphics_command(crate::graphics::process_command(
+            GraphicsCommand { image_id: Some(1), image_number: Some(2), ..Default::default() },
+            Vec::new(),
+            4,
+            true,
+        ));
+        assert_eq!(responses.lock().unwrap().last().unwrap(), "\x1b_Gi=1,I=2;EINVAL\x1b\\");
+    }
+
+    #[test]
+    fn relative_placement_errors_are_reported_on_the_wire() {
+        let size = TermSize::new(5, 10);
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(Config::default(), &size, listener);
+        let image = GraphicsCommand { image_id: Some(1), ..Default::default() };
+        term.graphics
+            .store(&image, crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])))
+            .unwrap();
+        term.graphics
+            .place_for_test(
+                &GraphicsCommand { placement_id: Some(1), ..image.clone() },
+                Point::default(),
+            )
+            .unwrap();
+
+        term.commit_graphics_command(ProcessedCommand::Metadata(GraphicsCommand {
+            action: Some(GraphicsAction::Place),
+            image_id: Some(1),
+            placement_id: Some(20),
+            parent_image_id: Some(99),
+            parent_placement_id: Some(1),
+            ..Default::default()
+        }));
+        term.commit_graphics_command(ProcessedCommand::Metadata(GraphicsCommand {
+            action: Some(GraphicsAction::Place),
+            image_id: Some(1),
+            placement_id: Some(21),
+            parent_image_id: Some(1),
+            parent_placement_id: Some(1),
+            unicode_placeholder: Some(1),
+            ..Default::default()
+        }));
+        for placement_id in 2..=9 {
+            term.graphics
+                .place_for_test(
+                    &GraphicsCommand {
+                        image_id: Some(1),
+                        placement_id: Some(placement_id),
+                        parent_image_id: Some(1),
+                        parent_placement_id: Some(placement_id - 1),
+                        ..Default::default()
+                    },
+                    Point::default(),
+                )
+                .unwrap();
+        }
+        term.commit_graphics_command(ProcessedCommand::Metadata(GraphicsCommand {
+            action: Some(GraphicsAction::Place),
+            image_id: Some(1),
+            placement_id: Some(10),
+            parent_image_id: Some(1),
+            parent_placement_id: Some(9),
+            ..Default::default()
+        }));
+        term.commit_graphics_command(ProcessedCommand::Metadata(GraphicsCommand {
+            action: Some(GraphicsAction::Place),
+            image_id: Some(1),
+            placement_id: Some(1),
+            parent_image_id: Some(1),
+            parent_placement_id: Some(9),
+            ..Default::default()
+        }));
+
+        assert_eq!(responses.lock().unwrap().as_slice(), [
+            "\x1b_Gi=1,p=20;ENOPARENT\x1b\\",
+            "\x1b_Gi=1,p=21;EINVAL\x1b\\",
+            "\x1b_Gi=1,p=10;ETOODEEP\x1b\\",
+            "\x1b_Gi=1,p=1;ECYCLE\x1b\\",
+        ]);
+    }
+
+    #[test]
+    fn fresh_alternate_screen_and_clear_all_remove_visible_graphics() {
+        let size = TermSize::new(5, 10);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let command = GraphicsCommand { image_id: Some(1), ..Default::default() };
+        let pixels = || crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4]));
+
+        term.swap_alt();
+        term.graphics.store(&command, pixels()).unwrap();
+        term.graphics.place_for_test(&command, Point::default()).unwrap();
+        term.swap_alt();
+        term.swap_alt();
+        assert!(term.graphics.placements().next().is_none());
+
+        term.graphics.store(&command, pixels()).unwrap();
+        term.graphics.place_for_test(&command, Point::default()).unwrap();
+        term.clear_screen(ansi::ClearMode::All);
+        assert!(term.graphics.placements().next().is_none());
+    }
+
+    #[test]
+    fn reset_and_text_erasure_follow_graphics_lifecycle_rules() {
+        let size = TermSize::new(5, 10);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let command = GraphicsCommand { image_id: Some(1), ..Default::default() };
+        term.graphics
+            .store(&command, crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])))
+            .unwrap();
+        term.graphics.place_for_test(&command, Point::default()).unwrap();
+
+        term.clear_line(ansi::LineClearMode::All);
+        term.erase_chars(1);
+        term.delete_chars(1);
+        assert_eq!(term.graphics.placements().count(), 1);
+
+        term.grid[Point::default()].c = crate::graphics::PLACEHOLDER;
+        term.erase_chars(1);
+        assert_ne!(term.grid[Point::default()].c, crate::graphics::PLACEHOLDER);
+        assert_eq!(term.graphics.placements().count(), 1);
+
+        term.reset_state();
+        assert!(term.graphics.images().next().is_none());
+        assert!(term.graphics.placements().next().is_none());
+    }
+
+    #[test]
+    fn disabling_local_graphics_transmission_cancels_deferred_commit() {
+        let size = TermSize::new(5, 3);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let command = GraphicsCommand { image_id: Some(1), ..Default::default() };
+        term.graphics_processing = true;
+        term.cancel_graphics_processing = false;
+        term.set_options(Config {
+            graphics: GraphicsConfig { local_transmission: false, ..Default::default() },
+            ..Default::default()
+        });
+        term.commit_graphics_command(ProcessedCommand::Decoded {
+            command,
+            image: crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])),
+        });
+
+        assert!(term.graphics.images().next().is_none());
+    }
+
+    #[test]
+    fn resize_refreshes_visible_range_before_quota_reduction() {
+        let size = TermSize::new(5, 2);
+        let config = Config {
+            graphics: GraphicsConfig { storage_limit: 12, ..Default::default() },
+            ..Default::default()
+        };
+        let mut term = Term::new(config, &size, VoidListener);
+        term.grid = Grid::new(2, 5, 20);
+        term.grid.scroll_up(&(Line(0)..Line(2)), 20);
+        for image_id in 1..=3 {
+            let command = GraphicsCommand { image_id: Some(image_id), ..Default::default() };
+            term.graphics
+                .store(
+                    &command,
+                    crate::graphics::PixelBuffer::from_rgba(
+                        1,
+                        1,
+                        Arc::from([image_id as u8, 0, 0, 255]),
+                    ),
+                )
+                .unwrap();
+            let line = if image_id == 2 { -15 } else { image_id as i32 - 6 };
+            term.graphics.place_for_test(&command, Point::new(Line(line), Column(0))).unwrap();
+        }
+        term.resize(TermSize::new(5, 10));
+        term.set_options(Config {
+            graphics: GraphicsConfig { storage_limit: 8, ..Default::default() },
+            ..Default::default()
+        });
+
+        assert!(term.graphics.image_by_id(NonZeroU32::new(1).unwrap()).is_some());
+        assert!(term.graphics.image_by_id(NonZeroU32::new(2).unwrap()).is_none());
+        assert!(term.graphics.image_by_id(NonZeroU32::new(3).unwrap()).is_some());
+    }
+
+    #[test]
+    fn deferred_frame_commit_refreshes_visible_eviction_range_after_resize() {
+        let size = TermSize::new(5, 2);
+        let config = Config {
+            graphics: GraphicsConfig { storage_limit: 12, ..Default::default() },
+            ..Default::default()
+        };
+        let mut term = Term::new(config, &size, VoidListener);
+        term.commit_graphics_command(ProcessedCommand::Error {
+            command: None,
+            error: GraphicsError::Invalid,
+        });
+        term.resize(TermSize::new(5, 10));
+        for image_id in 1..=3 {
+            term.graphics
+                .store(
+                    &GraphicsCommand { image_id: Some(image_id), ..Default::default() },
+                    crate::graphics::PixelBuffer::from_rgba(
+                        1,
+                        1,
+                        Arc::from([image_id as u8, 0, 0, 255]),
+                    ),
+                )
+                .unwrap();
+        }
+        term.graphics
+            .place_for_test(
+                &GraphicsCommand { image_id: Some(2), ..Default::default() },
+                Point::new(Line(5), Column(0)),
+            )
+            .unwrap();
+        term.graphics
+            .place_for_test(
+                &GraphicsCommand { image_id: Some(3), ..Default::default() },
+                Point::new(Line(-1), Column(0)),
+            )
+            .unwrap();
+
+        commit_processed(&mut term, ProcessedCommand::Decoded {
+            command: GraphicsCommand {
+                action: Some(GraphicsAction::TransmitFrame),
+                image_id: Some(1),
+                ..Default::default()
+            },
+            image: crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([9, 0, 0, 255])),
+        });
+
+        assert!(term.graphics.image_by_id(NonZeroU32::new(2).unwrap()).is_some());
+        assert!(term.graphics.image_by_id(NonZeroU32::new(3).unwrap()).is_none());
+    }
+
+    #[test]
+    fn disabling_local_transmission_cancels_frame_continuation() {
+        let size = TermSize::new(5, 3);
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(Config::default(), &size, listener);
+        let image = GraphicsCommand { image_id: Some(1), ..Default::default() };
+        term.graphics
+            .store(&image, crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4])))
+            .unwrap();
+        term.graphics_processing = true;
+        let work = term
+            .commit_deferred_graphics(PreparedGraphics::Command(ProcessedCommand::Decoded {
+                command: GraphicsCommand {
+                    action: Some(GraphicsAction::TransmitFrame),
+                    image_id: Some(1),
+                    ..Default::default()
+                },
+                image: crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([5, 6, 7, 8])),
+            }))
+            .unwrap();
+        term.set_options(Config {
+            graphics: GraphicsConfig { local_transmission: false, ..Default::default() },
+            ..Default::default()
+        });
+        term.commit_deferred_graphics(work.process());
+
+        assert_eq!(term.graphics.used_bytes(), 4);
+        assert!(responses.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deferred_graphics_anchor_follows_width_reflow() {
+        let size = TermSize::new(10, 3);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        for column in 0..10 {
+            term.grid[Line(0)][Column(column)].c = if column == 6 { 'X' } else { 'a' };
+        }
+        term.grid[Line(0)][Column(9)].flags.insert(Flags::WRAPLINE);
+        term.deferred_graphics_anchor = Some(Point::new(Line(0), Column(6)));
+        term.graphics_processing = true;
+        term.cancel_graphics_processing = false;
+
+        term.resize(TermSize::new(5, 3));
+
+        let anchor = term.deferred_graphics_anchor.unwrap();
+        assert_eq!(term.grid[anchor].c, 'X');
+    }
+
+    #[test]
+    fn graphics_anchor_follows_its_cell_through_width_reflow() {
+        let size = TermSize::new(10, 3);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        for column in 0..10 {
+            term.grid[Line(0)][Column(column)].c = if column == 6 { 'X' } else { 'a' };
+        }
+        term.grid[Line(0)][Column(9)].flags.insert(Flags::WRAPLINE);
+        term.grid.cursor.point = Point::new(Line(0), Column(9));
+        let command = GraphicsCommand { image_id: Some(1), ..Default::default() };
+        let pixels = crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4]));
+        term.graphics.store(&command, pixels).unwrap();
+        term.graphics.place_for_test(&command, Point::new(Line(0), Column(6))).unwrap();
+
+        term.resize(TermSize::new(5, 3));
+
+        let mut marker = None;
+        for line in term.grid.topmost_line().0..term.screen_lines() as i32 {
+            for column in 0..term.columns() {
+                let point = Point::new(Line(line), Column(column));
+                if term.grid[point].c == 'X' {
+                    marker = Some(point);
+                }
+            }
+        }
+        assert_eq!(term.graphics.placements().next().unwrap().anchor(), marker.unwrap());
+
+        term.resize(TermSize::new(10, 3));
+        let anchor = term.graphics.placements().next().unwrap().anchor();
+        assert_eq!(term.grid[anchor].c, 'X');
+    }
+
+    #[test]
+    fn first_scroll_retains_graphics_anchor_in_new_history() {
+        let size = TermSize::new(5, 10);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let command = GraphicsCommand { image_id: Some(1), ..Default::default() };
+        let pixels = crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4]));
+        term.graphics.store(&command, pixels).unwrap();
+        term.graphics.place_for_test(&command, Point::new(Line(0), Column(0))).unwrap();
+
+        term.scroll_up_relative(Line(0), 1);
+
+        assert_eq!(term.graphics.placements().next().unwrap().anchor().line, Line(-1));
+        assert_eq!(term.history_size(), 1);
+    }
+
+    #[test]
+    fn clearing_scrollback_does_not_delete_graphics() {
+        let size = TermSize::new(5, 10);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let command = GraphicsCommand { image_id: Some(1), ..Default::default() };
+        let pixels = crate::graphics::PixelBuffer::from_rgba(1, 1, Arc::from([1, 2, 3, 4]));
+        term.graphics.store(&command, pixels).unwrap();
+        term.graphics.place_for_test(&command, Point::new(Line(0), Column(0))).unwrap();
+        term.scroll_up_relative(Line(0), 1);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+
+        parser.advance(&mut term, b"\x1b[3J");
+
+        assert_eq!(term.history_size(), 0);
+        assert_eq!(term.graphics.placements().next().unwrap().anchor().line, Line(-1));
+    }
+
+    #[test]
+    fn kitty_placement_cursor_policy_moves_only_absolute_classic_placements() {
+        let size = TermSize::new(10, 10);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        term.grid.cursor.point = Point::new(Line(1), Column(1));
+        let placement = GraphicsCommand { columns: Some(3), rows: Some(2), ..Default::default() };
+
+        term.advance_graphics_cursor(&placement, (3, 2));
+        assert_eq!(term.grid.cursor.point, Point::new(Line(3), Column(4)));
+
+        for command in [
+            GraphicsCommand { cursor_policy: Some(1), ..placement.clone() },
+            GraphicsCommand { unicode_placeholder: Some(1), ..placement.clone() },
+            GraphicsCommand {
+                parent_image_id: Some(1),
+                parent_placement_id: Some(1),
+                ..placement.clone()
+            },
+        ] {
+            term.grid.cursor.point = Point::new(Line(1), Column(1));
+            term.advance_graphics_cursor(&command, (3, 2));
+            assert_eq!(term.grid.cursor.point, Point::new(Line(1), Column(1)));
+        }
+    }
+
+    #[test]
+    fn kitty_non_direct_transmission_ignores_chunk_flag() {
+        let size = TermSize::new(5, 10);
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(Config::default(), &size, listener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        for input in [
+            b"\x1b_Gt=f,m=1,i=1;L2FsYWNyaXR0eS1raXR0eS1taXNzaW5nLW9iamVjdA==\x1b\\".as_slice(),
+            b"\x1b_Gt=t,m=1,i=1;L2FsYWNyaXR0eS1raXR0eS1taXNzaW5nLW9iamVjdA==\x1b\\".as_slice(),
+            b"\x1b_Gt=s,m=1,i=1;L2FsYWNyaXR0eS1raXR0eS1taXNzaW5nLW9iamVjdA==\x1b\\".as_slice(),
+        ] {
+            let _consumed = parser.advance_until_terminated(&mut term, input);
+            let request = term.take_graphics_request().unwrap();
+            let processed = process_request_for_test(&term, request);
+            term.commit_graphics_command(processed);
+        }
+
+        assert_eq!(responses.lock().unwrap().as_slice(), [
+            "\x1b_Gi=1;EIO\x1b\\",
+            "\x1b_Gi=1;EIO\x1b\\",
+            "\x1b_Gi=1;EIO\x1b\\",
+        ]);
+    }
+
+    #[test]
+    fn parser_error_aborts_pending_graphics_transmission() {
+        let size = TermSize::new(5, 10);
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(Config::default(), &size, listener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+
+        parser.advance(&mut term, b"\x1b_Gi=7,f=32,s=1,v=1,m=1;AQID\x1b\\");
+        assert!(term.take_deferred_graphics().is_none());
+        parser.advance(&mut term, b"\x1b_Gi=invalid\x1b\\");
+        process_deferred(&mut term);
+        parser.advance(&mut term, b"\x1b_Gm=0;BA==\x1b\\");
+        process_deferred(&mut term);
+
+        assert!(term.graphics.image_by_id(NonZeroU32::new(7).unwrap()).is_none());
+        assert!(responses.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deferred_pipeline_commits_before_retained_suffix() {
+        let size = TermSize::new(5, 10);
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(Config::default(), &size, listener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        let input = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+
+        let consumed = parser.advance_until_terminated(&mut term, input);
+        let work = term.take_deferred_graphics().unwrap();
+        assert!(term.graphics_processing);
+        term.commit_deferred_graphics(work.process());
+        parser.advance(&mut term, &input[consumed..]);
+
+        let responses = responses.lock().unwrap();
+        assert_eq!(responses[0], "\x1b_Gi=31;OK\x1b\\");
+        assert!(responses[1].starts_with("\x1b[?"));
+    }
+
+    #[test]
+    fn kitty_chunked_transfer_commits_after_final_chunk() {
+        let size = TermSize::new(5, 10);
+        let config = Config { graphics: GraphicsConfig::default(), ..Default::default() };
+        let mut term = Term::new(config, &size, VoidListener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        let input = b"\x1b_Gf=32,s=1,v=1,i=9,m=1;AQID\x1b\\\x1b_Gm=0;BA==\x1b\\";
+
+        let first = parser.advance_until_terminated(&mut term, input);
+        assert!(term.take_graphics_request().is_none());
+        let second = parser.advance_until_terminated(&mut term, &input[first..]);
+        let request = term.take_graphics_request().unwrap();
+        let processed = process_request_for_test(&term, request);
+        term.commit_graphics_command(processed);
+
+        assert_eq!(first + second, input.len() - 1);
+        let image = term.graphics().image_by_id(std::num::NonZeroU32::new(9).unwrap()).unwrap();
+        assert_eq!(image.pixels().bytes(), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn kitty_chunking_uses_final_cursor_and_delete_aborts_pending_upload() {
+        let size = TermSize::new(10, 10);
+        let listener = RecordingListener::default();
+        let responses = listener.0.clone();
+        let mut term = Term::new(Config::default(), &size, listener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+
+        parser.advance(&mut term, b"\x1b_Ga=T,i=1,f=32,s=1,v=1,m=1,q=2;AQID\x1b\\");
+        assert!(term.take_graphics_request().is_none());
+        term.goto(4, 5);
+        parser.advance(&mut term, b"\x1b_Gm=0;BA==\x1b\\");
+        let request = term.take_graphics_request().unwrap();
+        assert_eq!(term.deferred_graphics_anchor, Some(Point::new(Line(4), Column(5))));
+        let processed = process_request_for_test(&term, request);
+        term.commit_graphics_command(processed);
+        assert_eq!(
+            term.graphics.placements().next().unwrap().anchor(),
+            Point::new(Line(4), Column(5))
+        );
+
+        parser.advance(&mut term, b"\x1b_Gi=2,f=32,s=1,v=1,m=1,q=2;AQID\x1b\\");
+        assert!(term.take_graphics_request().is_none());
+        parser.advance(&mut term, b"\x1b_Ga=d\x1b\\");
+        assert!(matches!(term.take_graphics_request(), Some(GraphicsRequest::Command { .. })));
+        parser.advance(&mut term, b"\x1b_Gi=2,f=32,s=1,v=1,q=2;AQIDBA==\x1b\\");
+        let request = term.take_graphics_request().unwrap();
+        let processed = process_request_for_test(&term, request);
+        term.commit_graphics_command(processed);
+        assert!(term.graphics.image_by_id(NonZeroU32::new(2).unwrap()).is_some());
+
+        parser.advance(&mut term, b"\x1b_Gi=41,p=7,f=32,s=1,v=1,m=1;AQID\x1b\\");
+        assert!(term.take_graphics_request().is_none());
+        parser.advance(&mut term, b"\x1b_Gm=0;\x1b\\");
+        let request = term.take_graphics_request().unwrap();
+        let processed = process_request_for_test(&term, request);
+        term.commit_graphics_command(processed);
+        assert_eq!(responses.lock().unwrap().as_slice(), ["\x1b_Gi=41,p=7;ENODATA\x1b\\"]);
+    }
+
+    #[test]
+    fn kitty_apc_stops_parser_at_command_boundary() {
+        let size = TermSize::new(5, 10);
+        let config = Config { graphics: GraphicsConfig::default(), ..Default::default() };
+        let mut term = Term::new(config, &size, VoidListener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        let input = b"\x1b_Gi=42;AAAA\x1b\\after";
+
+        let consumed = parser.advance_until_terminated(&mut term, input);
+        let command = term.graphics_command.take().unwrap().unwrap();
+
+        assert_eq!(command.command.image_id, Some(42));
+        assert_eq!(command.payload, b"AAAA");
+        assert_eq!(&input[consumed..], b"\\after");
+    }
 
     #[test]
     fn scroll_display_page_up() {
