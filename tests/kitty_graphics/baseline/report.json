@@ -59,7 +59,7 @@
   ],
   "purpose": "observational, not pass/fail",
   "schema": 1,
-  "source_digest": "6faf3fbf31bc315b2d9739431d08722286184c5fa12a16bd396931136d219bf1",
+  "source_digest": "bb4a14c41675a8407ee20169e10d181498eae9cc0eda6ba00fb46c63c68f2de2",
   "toolchain": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
   }
