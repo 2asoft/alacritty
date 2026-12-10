@@ -14,15 +14,15 @@
       "primary-device-attributes"
     ]
   },
-  "framebuffer_different_pixels": 11512,
+  "framebuffer_different_pixels": 10775,
   "observations": [
     {
       "available": true,
       "cell_size_response": true,
       "kgp_response": true,
-      "leaked_placeholder_magenta_pixels": 6,
+      "leaked_placeholder_magenta_pixels": 0,
       "primary_device_attributes_response": true,
-      "primary_red_pixels": 0,
+      "primary_red_pixels": 1296,
       "response_sequence": [
         "kgp-ok",
         "text-area-pixels",
@@ -34,7 +34,7 @@
       "terminal": "alacritty",
       "text_area_pixel_response": true,
       "version": "alacritty 0.18.0-dev",
-      "virtual_green_pixels": 0
+      "virtual_green_pixels": 162
     },
     {
       "available": true,
@@ -59,7 +59,7 @@
   ],
   "purpose": "observational, not pass/fail",
   "schema": 1,
-  "source_digest": "ccd415f2180a65effbf68b51b80489a42d3f6fb45d7e6a43ce4fc68c0590556e",
+  "source_digest": "7722ebfd84f7e7bfde95a4c2121a5de1319afef67a26795060e0aa8c0e3be0e9",
   "toolchain": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
   }

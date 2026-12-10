@@ -29,6 +29,8 @@ pub enum Topic {
     BlinkCursor,
     BlinkTimeout,
     Frame,
+    /// Wakeup timer for advancing active Kitty graphics animations.
+    GraphicsAnimation,
 }
 
 /// Event scheduled to be emitted at a specific time.

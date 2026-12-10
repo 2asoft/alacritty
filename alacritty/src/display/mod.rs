@@ -2,6 +2,7 @@
 //! GPU drawing.
 
 use std::cmp;
+use std::collections::HashSet;
 use std::fmt::{self, Formatter};
 use std::mem::{self, ManuallyDrop};
 use std::num::NonZeroU32;
@@ -44,7 +45,7 @@ use crate::config::window::Dimensions;
 use crate::config::window::StartupMode;
 use crate::display::bell::VisualBell;
 use crate::display::color::{List, Rgb};
-use crate::display::content::{RenderableContent, RenderableCursor};
+use crate::display::content::{RenderableCell, RenderableContent, RenderableCursor};
 use crate::display::cursor::IntoRects;
 use crate::display::damage::{DamageTracker, damage_y_to_viewport_y};
 use crate::display::hint::{HintMatch, HintState};
@@ -53,7 +54,7 @@ use crate::display::window::Window;
 use crate::event::{Event, EventType, Mouse, SearchState};
 use crate::message_bar::{MessageBuffer, MessageType};
 use crate::renderer::rects::{RenderLine, RenderLines, RenderRect};
-use crate::renderer::{self, GlyphCache, Renderer, platform};
+use crate::renderer::{self, GlyphCache, RenderableImage, Renderer, platform};
 use crate::scheduler::{Scheduler, TimerId, Topic};
 use crate::string::{ShortenDirection, StrShortener};
 
@@ -78,6 +79,106 @@ const SHORTENER: char = '…';
 
 /// Color which is used to highlight damaged rects when debugging.
 const DAMAGE_RECT_COLOR: Rgb = Rgb::new(255, 0, 255);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlaceholderGeometry {
+    source_x: f64,
+    source_y: f64,
+    source_width: f64,
+    source_height: f64,
+    destination_x: f32,
+    destination_y: f32,
+    destination_width: f32,
+    destination_height: f32,
+}
+
+fn background_pass_cell(mut cell: RenderableCell) -> RenderableCell {
+    cell.character = ' ';
+    cell.flags &= Flags::WIDE_CHAR;
+    cell.extra = None;
+    cell
+}
+
+fn classic_dimensions(
+    source: (u32, u32),
+    cells: (Option<u32>, Option<u32>),
+    cell: (f32, f32),
+    offset: (u32, u32),
+) -> (f32, f32) {
+    let x_offset = (offset.0 as f32).min((cell.0 - 1.).max(0.));
+    let y_offset = (offset.1 as f32).min((cell.1 - 1.).max(0.));
+    match cells {
+        (Some(columns), Some(rows)) => {
+            (columns as f32 * cell.0 - x_offset, rows as f32 * cell.1 - y_offset)
+        },
+        (Some(columns), None) => {
+            let width = columns as f32 * cell.0 - x_offset;
+            (width, width * source.1 as f32 / source.0 as f32)
+        },
+        (None, Some(rows)) => {
+            let height = rows as f32 * cell.1 - y_offset;
+            (height * source.0 as f32 / source.1 as f32, height)
+        },
+        (None, None) => (source.0 as f32, source.1 as f32),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn placeholder_geometry(
+    source_x: u32,
+    source_y: u32,
+    source_width: u32,
+    source_height: u32,
+    columns: u32,
+    rows: u32,
+    column: u16,
+    row: u16,
+    cell_width: f32,
+    cell_height: f32,
+) -> Option<PlaceholderGeometry> {
+    if source_width == 0 || source_height == 0 || columns == 0 || rows == 0 {
+        return None;
+    }
+    let grid_width = f64::from(columns) * f64::from(cell_width);
+    let grid_height = f64::from(rows) * f64::from(cell_height);
+    let scale = (grid_width / f64::from(source_width)).min(grid_height / f64::from(source_height));
+    if !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    let image_width = f64::from(source_width) * scale;
+    let image_height = f64::from(source_height) * scale;
+    let image_left = (grid_width - image_width) / 2.;
+    let image_top = (grid_height - image_height) / 2.;
+    let cell_left = f64::from(column) * f64::from(cell_width);
+    let cell_top = f64::from(row) * f64::from(cell_height);
+    let left = cell_left.max(image_left);
+    let right = (cell_left + f64::from(cell_width)).min(image_left + image_width);
+    let top = cell_top.max(image_top);
+    let bottom = (cell_top + f64::from(cell_height)).min(image_top + image_height);
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let source_left = ((left - image_left) / scale).clamp(0., f64::from(source_width));
+    let source_right = ((right - image_left) / scale).clamp(0., f64::from(source_width));
+    let source_top = ((top - image_top) / scale).clamp(0., f64::from(source_height));
+    let source_bottom = ((bottom - image_top) / scale).clamp(0., f64::from(source_height));
+    let sampled_width = source_right - source_left;
+    let sampled_height = source_bottom - source_top;
+    if sampled_width <= 0. || sampled_height <= 0. {
+        return None;
+    }
+
+    Some(PlaceholderGeometry {
+        source_x: f64::from(source_x) + source_left,
+        source_y: f64::from(source_y) + source_top,
+        source_width: sampled_width,
+        source_height: sampled_height,
+        destination_x: (left - cell_left) as f32,
+        destination_y: (top - cell_top) as f32,
+        destination_width: (right - left) as f32,
+        destination_height: (bottom - top) as f32,
+    })
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -710,6 +811,8 @@ impl Display {
             self.window.set_resize_increments(PhysicalSize::new(cell_width, cell_height));
         }
 
+        terminal.set_cell_dimensions(cell_width.round() as u16, cell_height.round() as u16);
+
         // Resize when terminal when its dimensions have changed.
         if self.size_info.screen_lines() != new_size.screen_lines
             || self.size_info.columns() != new_size.columns()
@@ -780,6 +883,21 @@ impl Display {
         config: &UiConfig,
         search_state: &mut SearchState,
     ) {
+        let window_id = self.window.id();
+        let animation_timer = TimerId::new(Topic::GraphicsAnimation, window_id);
+        scheduler.unschedule(animation_timer);
+        if let Some(interval) = terminal.advance_graphics_animations(Instant::now()) {
+            scheduler.schedule(
+                Event::new(
+                    EventType::Terminal(alacritty_terminal::event::Event::Wakeup),
+                    window_id,
+                ),
+                interval,
+                false,
+                animation_timer,
+            );
+        }
+
         // Collect renderable content before the terminal is dropped.
         let mut content = RenderableContent::new(config, self, &terminal, search_state);
         let mut grid_cells = Vec::new();
@@ -792,10 +910,134 @@ impl Display {
         let display_offset = content.display_offset();
         let cursor = content.cursor();
 
+        let size_info = self.size_info;
+        let snapshot = terminal.graphics_render_snapshot();
+        let renderables = snapshot.classic;
+        let mut graphics: Vec<_> = renderables
+            .into_iter()
+            .filter_map(|graphic| {
+                let viewport_line = i64::from(graphic.line.0) + display_offset as i64;
+                let image_width = graphic.pixels.width();
+                let image_height = graphic.pixels.height();
+                let source_x = graphic.source_x.min(image_width);
+                let source_y = graphic.source_y.min(image_height);
+                let source_width = graphic
+                    .source_width
+                    .unwrap_or(image_width - source_x)
+                    .min(image_width - source_x);
+                let source_height = graphic
+                    .source_height
+                    .unwrap_or(image_height - source_y)
+                    .min(image_height - source_y);
+                if source_width == 0 || source_height == 0 {
+                    return None;
+                }
+
+                let cell_width = size_info.cell_width();
+                let cell_height = size_info.cell_height();
+                let (width, height) = classic_dimensions(
+                    (source_width, source_height),
+                    (graphic.columns, graphic.rows),
+                    (cell_width, cell_height),
+                    (graphic.x_offset, graphic.y_offset),
+                );
+                let (clip_top, clip_bottom) = graphic.clip_region.map_or(
+                    (f32::NEG_INFINITY, f32::INFINITY),
+                    |(start, end)| {
+                        (
+                            size_info.padding_y()
+                                + (i64::from(start.0) + display_offset as i64) as f32 * cell_height,
+                            size_info.padding_y()
+                                + (i64::from(end.0) + display_offset as i64) as f32 * cell_height,
+                        )
+                    },
+                );
+                Some(RenderableImage {
+                    image: graphic.image,
+                    content_generation: graphic.content_generation,
+                    pixels: graphic.pixels,
+                    x: size_info.padding_x()
+                        + graphic.column as f32 * cell_width
+                        + (graphic.x_offset as f32).min((cell_width - 1.).max(0.)),
+                    y: size_info.padding_y()
+                        + viewport_line as f32 * cell_height
+                        + (graphic.y_offset as f32).min((cell_height - 1.).max(0.)),
+                    width,
+                    height,
+                    source_x: f64::from(source_x),
+                    source_y: f64::from(source_y),
+                    source_width: f64::from(source_width),
+                    source_height: f64::from(source_height),
+                    z_index: graphic.z_index,
+                    image_id: graphic.image_id,
+                    creation_serial: graphic.creation_serial,
+                    clip_top,
+                    clip_bottom,
+                })
+            })
+            .collect();
+
+        let cell_width = size_info.cell_width();
+        let cell_height = size_info.cell_height();
+        let mut rendered_placeholders = HashSet::<(usize, usize)>::new();
+        for placeholder in snapshot.placeholders {
+            let viewport_line = placeholder.point.line;
+            let column = placeholder.point.column.0;
+            let prototype = placeholder.prototype;
+            let (Some(columns), Some(rows)) = (prototype.columns, prototype.rows) else {
+                continue;
+            };
+
+            let image_width = prototype.pixels.width();
+            let image_height = prototype.pixels.height();
+            let crop_x = prototype.source_x.min(image_width);
+            let crop_y = prototype.source_y.min(image_height);
+            let crop_width =
+                prototype.source_width.unwrap_or(image_width - crop_x).min(image_width - crop_x);
+            let crop_height =
+                prototype.source_height.unwrap_or(image_height - crop_y).min(image_height - crop_y);
+            rendered_placeholders.insert((viewport_line, column));
+            let Some(geometry) = placeholder_geometry(
+                crop_x,
+                crop_y,
+                crop_width,
+                crop_height,
+                columns,
+                rows,
+                placeholder.column,
+                placeholder.row,
+                cell_width,
+                cell_height,
+            ) else {
+                continue;
+            };
+            graphics.push(RenderableImage {
+                image: prototype.image,
+                content_generation: prototype.content_generation,
+                pixels: prototype.pixels,
+                x: size_info.padding_x() + column as f32 * cell_width + geometry.destination_x,
+                y: size_info.padding_y()
+                    + viewport_line as f32 * cell_height
+                    + geometry.destination_y,
+                width: geometry.destination_width,
+                height: geometry.destination_height,
+                source_x: geometry.source_x,
+                source_y: geometry.source_y,
+                source_width: geometry.source_width,
+                source_height: geometry.source_height,
+                z_index: prototype.z_index,
+                image_id: prototype.image_id,
+                creation_serial: prototype.creation_serial,
+                clip_top: f32::NEG_INFINITY,
+                clip_bottom: f32::INFINITY,
+            });
+        }
+
+        graphics.sort_by_key(|image| (image.z_index, image.image_id, image.creation_serial));
+
         let cursor_point = terminal.grid().cursor.point;
         let total_lines = terminal.grid().total_lines();
         let metrics = self.glyph_cache.font_metrics();
-        let size_info = self.size_info;
 
         let vi_mode = terminal.mode().contains(TermMode::VI);
         let vi_cursor_point = if vi_mode { Some(terminal.vi_mode_cursor.point) } else { None };
@@ -836,6 +1078,11 @@ impl Display {
         self.make_current();
 
         self.renderer.clear(background_color, config.window_opacity());
+        let image_cache_limit = config.terminal.graphics.storage_limit;
+        let very_negative_end = graphics.partition_point(|image| image.z_index < i32::MIN / 2);
+        let negative_end = graphics.partition_point(|image| image.z_index < 0);
+        let split_cells = very_negative_end < negative_end;
+        self.renderer.draw_images(&size_info, &graphics[..very_negative_end], image_cache_limit);
         let mut lines = RenderLines::new();
 
         // Optimize loop hint comparator.
@@ -855,7 +1102,25 @@ impl Display {
             let vi_highlighted_hint = &self.vi_highlighted_hint;
             let damage_tracker = &mut self.damage_tracker;
 
+            if split_cells {
+                let backgrounds = grid_cells.iter().cloned().map(background_pass_cell);
+                self.renderer.draw_cells(&size_info, glyph_cache, backgrounds);
+                self.renderer.draw_images(
+                    &size_info,
+                    &graphics[very_negative_end..negative_end],
+                    image_cache_limit,
+                );
+            }
+
             let cells = grid_cells.into_iter().map(|mut cell| {
+                if split_cells {
+                    cell.bg_alpha = 0.;
+                }
+                if rendered_placeholders.contains(&(cell.point.line, cell.point.column.0)) {
+                    cell.character = ' ';
+                    cell.extra = None;
+                    cell.flags.remove(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+                }
                 // Underline hints hovered by mouse or vi mode cursor.
                 if has_highlighted_hint {
                     let point = term::viewport_to_point(display_offset, cell.point);
@@ -878,7 +1143,10 @@ impl Display {
             self.renderer.draw_cells(&size_info, glyph_cache, cells);
         }
 
-        let mut rects = lines.rects(&metrics, &size_info);
+        self.renderer.draw_rects(&size_info, &metrics, lines.rects(&metrics, &size_info));
+        self.renderer.draw_images(&size_info, &graphics[negative_end..], image_cache_limit);
+
+        let mut rects = Vec::new();
 
         if let Some(vi_cursor_point) = vi_cursor_point {
             // Indicate vi mode by showing the cursor's position in the top right corner.
@@ -1631,4 +1899,116 @@ fn window_size(
     let height = (padding.1).mul_add(2., grid_height).floor();
 
     PhysicalSize::new(width as u32, height as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_geometry_fits_and_centers_image_in_virtual_grid() {
+        assert_eq!(placeholder_geometry(0, 0, 10, 20, 4, 2, 0, 0, 10., 20.), None);
+        assert_eq!(
+            placeholder_geometry(0, 0, 10, 20, 4, 2, 1, 0, 10., 20.),
+            Some(PlaceholderGeometry {
+                source_x: 0.,
+                source_y: 0.,
+                source_width: 5.,
+                source_height: 10.,
+                destination_x: 0.,
+                destination_y: 0.,
+                destination_width: 10.,
+                destination_height: 20.,
+            })
+        );
+        assert_eq!(
+            placeholder_geometry(0, 0, 10, 20, 4, 2, 2, 1, 10., 20.),
+            Some(PlaceholderGeometry {
+                source_x: 5.,
+                source_y: 10.,
+                source_width: 5.,
+                source_height: 10.,
+                destination_x: 0.,
+                destination_y: 0.,
+                destination_width: 10.,
+                destination_height: 20.,
+            })
+        );
+    }
+
+    #[test]
+    fn upscaled_single_pixel_covers_all_placeholder_cells() {
+        for row in 0..2 {
+            for column in 0..2 {
+                assert!(
+                    placeholder_geometry(0, 0, 1, 1, 2, 2, column, row, 10., 10.).is_some(),
+                    "missing tile at row={row} column={column}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn classic_dimensions_preserve_native_pixels_and_inferred_aspect() {
+        assert_eq!(classic_dimensions((3, 2), (None, None), (10., 20.), (0, 0)), (3., 2.));
+        assert_eq!(classic_dimensions((100, 50), (Some(5), None), (10., 20.), (0, 0)), (50., 25.));
+        assert_eq!(classic_dimensions((100, 50), (None, Some(2)), (10., 20.), (0, 0)), (80., 40.));
+        assert_eq!(
+            classic_dimensions((100, 50), (Some(5), Some(2)), (10., 20.), (0, 0)),
+            (50., 40.)
+        );
+        assert_eq!(classic_dimensions((100, 50), (Some(5), None), (10., 20.), (2, 0)), (48., 24.));
+        assert_eq!(classic_dimensions((100, 50), (None, Some(2)), (10., 20.), (0, 2)), (76., 38.));
+        assert_eq!(
+            classic_dimensions((100, 50), (Some(5), Some(2)), (10., 20.), (2, 2)),
+            (48., 38.)
+        );
+    }
+
+    #[test]
+    fn placeholder_geometry_keeps_fractional_source_edges_for_enlarged_pixel() {
+        let top_left = placeholder_geometry(0, 0, 1, 1, 2, 2, 0, 0, 10., 10.).unwrap();
+        let top_right = placeholder_geometry(0, 0, 1, 1, 2, 2, 1, 0, 10., 10.).unwrap();
+        let bottom_left = placeholder_geometry(0, 0, 1, 1, 2, 2, 0, 1, 10., 10.).unwrap();
+        assert_eq!(top_left, PlaceholderGeometry {
+            source_x: 0.,
+            source_y: 0.,
+            source_width: 0.5,
+            source_height: 0.5,
+            destination_x: 0.,
+            destination_y: 0.,
+            destination_width: 10.,
+            destination_height: 10.,
+        },);
+        assert_eq!(top_left.source_x + top_left.source_width, top_right.source_x);
+        assert_eq!(top_left.source_y + top_left.source_height, bottom_left.source_y);
+        assert_eq!(top_right.source_x, 0.5);
+        assert_eq!(top_right.source_width, 0.5);
+        assert_eq!(bottom_left.source_y, 0.5);
+        assert_eq!(bottom_left.source_height, 0.5);
+    }
+
+    #[test]
+    fn background_pass_preserves_wide_cell_width_and_clears_text_decorations() {
+        // Arrange
+        let cell = RenderableCell {
+            point: Point::new(0, Column(0)),
+            character: '漢',
+            extra: None,
+            fg: Rgb::new(255, 255, 255),
+            bg: Rgb::new(17, 34, 51),
+            bg_alpha: 1.0,
+            underline: Rgb::new(0, 0, 0),
+            flags: Flags::WIDE_CHAR | Flags::BOLD | Flags::UNDERLINE | Flags::STRIKEOUT,
+        };
+
+        // Act
+        let background = background_pass_cell(cell);
+
+        // Assert
+        assert_eq!(background.character, ' ');
+        assert_eq!(background.flags, Flags::WIDE_CHAR);
+        assert_eq!(background.bg, Rgb::new(17, 34, 51));
+        assert_eq!(background.bg_alpha, 1.0);
+    }
 }
