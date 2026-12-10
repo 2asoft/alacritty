@@ -625,6 +625,24 @@ Windows: _"powershell"_
 
 	Default: _"OnlyCopy"_
 
+## GRAPHICS
+
+	This section documents the *[terminal.graphics]* table.
+
+	*storage_limit* = _<integer>_
+
+		Maximum decoded image bytes retained for each terminal screen buffer.
+
+		Default: _320000000_
+
+	*local_transmission* = _true_ | _false_
+
+		Allow graphics commands to read regular files, temporary files, and shared
+		memory from the host. Shared-memory transmission uses POSIX shared memory
+		on Unix; non-Unix hosts return _ENOTSUP_. Direct transfers are unaffected.
+
+		Default: _true_
+
 # MOUSE
 
 This section documents the *[mouse]* table of the configuration file.

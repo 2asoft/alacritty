@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Native Kitty graphics parsing, bounded image decoding and transports, placements, animation, storage, ordered protocol responses, off-lock deferred processing, and scroll-independent virtual prototypes
 - Web Assembly build support (without the PTY modules)
 - `tty::foreground_process_path` to query the working directory of a PTY's controlling process
 
